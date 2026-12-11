@@ -569,6 +569,40 @@ class TestConcurrencySafety(unittest.TestCase):
         self.assertEqual({r.verdict for r in reports}, {"KNOWN_MALICIOUS"})
 
 
+class TestCompromiseHistory(unittest.TestCase):
+    """Found live: mem8 is a real project whose 6.0.1 release was hijacked (MAL-2026-5319).
+    The bad release must be caught; the clean 6.0.0 must pass, but with a warning."""
+    MEM8 = {"vulns": [{"id": "MAL-2026-5319", "summary": "Malicious code in mem8 (PyPI)",
+                       "affected": [{"package": {"name": "mem8"}, "versions": ["6.0.1"]}]}]}
+
+    def _osv(self, url, body, timeout=20):
+        v = body.get("version")
+        return self.MEM8 if v in (None, "6.0.1") else {"vulns": []}
+
+    def test_osv_keeps_affected_versions(self):
+        r = intel.parse_osv(self.MEM8["vulns"])
+        self.assertEqual(r["malicious"][0]["versions"], ["6.0.1"])
+
+    def test_clean_release_of_hijacked_project_passes_with_history(self):
+        meta = {"info": {"name": "mem8", "version": "6.0.0", "project_urls": {}},
+                "urls": [{"filename": "mem8-6.0.0-py3-none-any.whl", "url": "x", "digests": {}}]}
+        with mock.patch.object(core, "pypi_meta", return_value=meta), \
+             mock.patch.object(intel, "_post_json", side_effect=self._osv), \
+             mock.patch.object(intel, "provenance", return_value={"ok": True, "attested": False, "publishers": []}):
+            r = core.check("mem8==6.0.0")
+        self.assertNotEqual(r.verdict, "KNOWN_MALICIOUS")
+        self.assertEqual([m["id"] for m in r.history], ["MAL-2026-5319"])
+
+    def test_hook_allows_but_warns(self):
+        from sourcematch import hook
+        r = core.Report(package="mem8", version="6.0.0", verdict="MATCH",
+                        history=[{"id": "MAL-2026-5319", "summary": "", "versions": ["6.0.1"]}])
+        out = hook.decide([r])
+        self.assertNotIn("permissionDecision", out.get("hookSpecificOutput", {}))
+        self.assertIn("6.0.1", out["systemMessage"])
+        self.assertTrue(out["systemMessage"].startswith("⚠"))
+
+
 class TestRequirements(unittest.TestCase):
     def test_parse(self):
         text = """# deps

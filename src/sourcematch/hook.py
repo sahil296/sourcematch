@@ -183,6 +183,11 @@ def decide(reports) -> dict | None:
             "systemMessage": f"🛑 sourcematch blocked an install: {lines}",
         }
     parts = []
+    hist = [r for r in reports if r.history and r.verdict in ("MATCH", "MINOR_DIFFS", "UNVERIFIED")]
+    if hist:
+        parts.append("past malware in " + ", ".join(
+            f"{r.package} (earlier release {', '.join(r.history[0].get('versions', [])[:2]) or '?'}, "
+            f"{r.history[0]['id']}; this version is clean)" for r in hist[:3]))
     if any(r.advisories and not r.advisories.get("ok", True) for r in reports):
         parts.append("malware database unreachable, so known-malware checks were skipped")
     if ok:
@@ -193,13 +198,14 @@ def decide(reports) -> dict | None:
     if not parts:
         return None
     msg = "sourcematch: " + "; ".join(parts)
-    clean = not unverified and not any(r.advisories and not r.advisories.get("ok", True) for r in reports)
+    clean = not unverified and not hist and not any(
+        r.advisories and not r.advisories.get("ok", True) for r in reports)
     out = {"systemMessage": ("✔ " if clean else "⚠ ") + msg}
-    if unverified:
+    if unverified or hist:
         out["hookSpecificOutput"] = {
             "hookEventName": "PreToolUse",
-            "additionalContext": msg + ". Unverified means it could not be checked, not that it is safe; "
-                                       "mention this to the user.",
+            "additionalContext": msg + ". Unverified means it could not be checked, not that it is safe. "
+                                       "Mention these notes to the user.",
         }
     return out
 

@@ -72,6 +72,7 @@ class Report:
     advisories: dict | None = None                       # OSV.dev
     provenance: dict | None = None                       # PyPI PEP 740 attestations
     timings: dict[str, float] = field(default_factory=dict)  # seconds per step
+    history: list[dict] = field(default_factory=list)   # malware in OTHER releases of this project
 
     def timed(self, step: str, t0: float) -> None:
         self.timings[step] = round(self.timings.get(step, 0) + time.perf_counter() - t0, 2)
@@ -415,6 +416,9 @@ def check(spec: str, use_intel: bool = True) -> Report:
         if report.advisories.get("malicious"):
             report.verdict = verdict(report)
             return report  # known malware: no need to clone anything
+        # This version is clean - but was the project ever hijacked? (e.g. mem8 6.0.1)
+        past = osv(info["name"], None, cache)
+        report.history = [m for m in past.get("malicious", []) if version not in m.get("versions", [])]
         t0 = time.perf_counter()
         report.provenance = provenance(info["name"], version, wheel["filename"], cache)
         report.timed("provenance", t0)

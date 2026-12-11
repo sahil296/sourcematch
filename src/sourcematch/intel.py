@@ -118,7 +118,11 @@ def parse_osv(vulns: list[dict]) -> dict:
     malicious, other = [], []
     for v in vulns:
         entry = {"id": v.get("id"), "summary": (v.get("summary") or v.get("details") or "")[:200]}
-        (malicious if is_malware(v) else other).append(entry)
+        if is_malware(v):
+            entry["versions"] = sorted({ver for a in v.get("affected") or [] for ver in a.get("versions") or []})
+            malicious.append(entry)
+        else:
+            other.append(entry)
     return {"ok": True, "malicious": malicious, "vulnerabilities": other}
 
 

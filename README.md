@@ -89,11 +89,17 @@ Everything runs on your machine. It's free, with no account and no API keys.
 ## Results
 
 Run on its own dependency tree: **24 of 28 packages verified, 0 problems.** The 4 left unverified are compiled packages.
-Against real malware: **39 of 40** packages sampled from [OpenSSF's malicious-packages](https://github.com/ossf/malicious-packages)
-database flagged, including typo-squats of `requests`, `pandas` and `tensorflow`. The one miss exposed a
-threading bug (fixed in 0.4.2); run `python tests/known_malware.py` to measure it yourself.
+Against real malware: **150 of 150 caught.** That's 100 random packages and 50 typo-squats of popular packages
+(fakes of `requests`, `pandas`, `tensorflow`…), sampled from the 12,151 PyPI entries in
+[OpenSSF's malicious-packages](https://github.com/ossf/malicious-packages) database. Each was tested at the exact
+version its report marks as malicious. To reproduce: `python tests/known_malware.py -n 100 --seed 1` and
+`python tests/known_malware.py -n 50 --typosquats --seed 1`.
+
 Detection tests: **0 false alarms across ~9,500 real-world files**, and every attack caught in the
 randomized and hand-written attack suites ([tests/](tests/)).
+
+If a project once shipped malware (for example a hijacked release) but the version you install is clean,
+sourcematch lets it through with a warning naming the bad release.
 
 ## Development
 

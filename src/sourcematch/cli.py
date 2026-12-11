@@ -45,9 +45,14 @@ def reason(r: Report) -> str:
                                                        " (compiled package)")
     prov = r.provenance or {}
     if prov.get("attested"):
-        return f"signed build from {prov['publishers'][0].get('repository')}"
-    n = sum(r.counts().values())
-    return f"{n} file{'s' if n != 1 else ''} match source"
+        text = f"signed build from {prov['publishers'][0].get('repository')}"
+    else:
+        n = sum(r.counts().values())
+        text = f"{n} file{'s' if n != 1 else ''} match source"
+    if r.history:
+        bad = ", ".join(v for m in r.history for v in m.get("versions", [])[:2]) or "an earlier release"
+        text += f" - note: this project once shipped malware ({bad}, {r.history[0]['id']})"
+    return text
 
 
 def print_line(r: Report, width: int) -> None:

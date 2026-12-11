@@ -38,6 +38,7 @@ def compact(r) -> dict:
         "known_malicious": adv.get("malicious", []),
         "vulnerabilities": [v["id"] for v in adv.get("vulnerabilities", [])],
         "files_checked": sum(d["counts"].values()),
+        "past_malicious_releases": [{"id": m["id"], "versions": m.get("versions", [])} for m in d.get("history", [])],
         "timings_s": d.get("timings", {}),
         "flagged_files": [{k: f[k] for k in ("path", "status", "risk", "score", "note")}
                           for f in d["files"] if f["status"] != "MATCH"],
