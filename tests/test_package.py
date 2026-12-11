@@ -369,6 +369,7 @@ class TestVersions(unittest.TestCase):
         """pyproject, package, Claude Code plugin and the plugin's pinned install tag must
         all agree, or users get a different version than advertised."""
         import re as _re
+        re = _re
         import sourcematch
         root = Path(__file__).resolve().parent.parent
         v = sourcematch.__version__
@@ -376,7 +377,8 @@ class TestVersions(unittest.TestCase):
         plugin = json.loads((root / "plugin/.claude-plugin/plugin.json").read_text())["version"]
         mcp_args = json.loads((root / "plugin/.mcp.json").read_text())["mcpServers"]["sourcematch"]["args"]
         pinned = next(a for a in mcp_args if a.startswith("git+")).rsplit("@v", 1)[1]
-        self.assertEqual({pyproject, plugin, pinned}, {v})
+        hook_pin = re.search(r"sourcematch@v([\w.]+)", (root / "plugin/hooks/check-install.sh").read_text()).group(1)
+        self.assertEqual({pyproject, plugin, pinned, hook_pin}, {v})
 
 
 class TestSetupSafety(unittest.TestCase):
@@ -436,6 +438,98 @@ class TestSetupSafety(unittest.TestCase):
         self.assertEqual(cmd, ["/opt/bin/uvx", "--from",
                                f"git+https://github.com/sahil296/sourcematch@v{sourcematch.__version__}",
                                "sourcematch-mcp"])
+
+
+class TestInstallHook(unittest.TestCase):
+    """The hook that checks packages before an AI agent installs them."""
+
+    def setUp(self):
+        from sourcematch import hook
+        self.h = hook
+
+    def test_finds_installs_in_real_commands(self):
+        cases = {
+            "pip install requests": ["requests"],
+            "cd app && python3 -m pip install --index-url https://x/simple httpx -q": ["httpx"],
+            "uv add fastapi uvicorn --dev": ["fastapi", "uvicorn"],
+            "poetry add pydantic@^2 --group dev": ["pydantic"],
+            "uvx --from black==24.1 black src": ["black==24.1"],
+            "uvx ruff check .": ["ruff"],
+            "pip install requests; pip install flask": ["requests", "flask"],
+        }
+        for cmd, want in cases.items():
+            self.assertEqual(self.h.find_installs(cmd)[0], want, cmd)
+
+    def test_ignores_things_that_only_look_like_installs(self):
+        for cmd in ("echo pip install requests", "git commit -m 'pip install x'", "pip list",
+                    "npm install left-pad", "ls -la", "grep -r 'uv add' ."):
+            self.assertEqual(self.h.find_installs(cmd)[0], [], cmd)
+
+    def test_requirements_file_and_uncheckable_sources(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "req.txt").write_text("idna==3.22\nsix\n")
+        specs, skipped = self.h.find_installs("pip install -r req.txt -e . git+https://github.com/x/y", str(d))
+        self.assertEqual(specs, ["idna==3.22", "six"])
+        self.assertEqual(skipped, [".", "git+https://github.com/x/y"])
+
+    def _r(self, verdict, **kw):
+        return core.Report(package=kw.pop("package", "p"), version="1", verdict=verdict, **kw)
+
+    def test_blocks_malware_with_reason(self):
+        mal = self._r("KNOWN_MALICIOUS", package="ctx", advisories={
+            "ok": True, "malicious": [{"id": "GHSA-x", "summary": "Malware in ctx"}], "vulnerabilities": []})
+        out = self.h.decide([mal, self._r("MATCH")])
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso["permissionDecision"], "deny")
+        self.assertIn("ctx", hso["permissionDecisionReason"])
+        self.assertIn("GHSA-x", out["systemMessage"])
+
+    def test_blocks_source_mismatch(self):
+        f = core.FileResult("pkg/evil.py", "NOT_IN_SOURCE", "high")
+        out = self.h.decide([self._r("MISMATCH", files=[f])])
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("pkg/evil.py", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_unverified_is_allowed_with_a_note(self):
+        out = self.h.decide([self._r("UNVERIFIED", package="cryptography", error="no pure-Python wheel")])
+        self.assertNotIn("permissionDecision", out.get("hookSpecificOutput", {}))
+        self.assertIn("cryptography", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_all_verified_never_blocks(self):
+        out = self.h.decide([self._r("MATCH"), self._r("MINOR_DIFFS")])
+        self.assertNotIn("hookSpecificOutput", out)
+        self.assertIn("2 verified", out["systemMessage"])
+
+    def _run_main(self, event, scan_result=None, scan_error=None):
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        target = mock.patch.object(core, "scan", side_effect=scan_error) if scan_error else \
+            mock.patch.object(core, "scan", return_value=scan_result or [])
+        with target as sc, mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(buf):
+            rc = self.h.main()
+        return rc, buf.getvalue(), sc
+
+    def test_non_install_commands_are_silent_and_skip_checks(self):
+        rc, out, sc = self._run_main({"tool_name": "Bash", "tool_input": {"command": "pytest -q"}})
+        self.assertEqual((rc, out), (0, ""))
+        sc.assert_not_called()
+
+    def test_fails_open_when_sourcematch_breaks(self):
+        rc, out, _ = self._run_main({"tool_name": "Bash", "tool_input": {"command": "pip install x"}},
+                                    scan_error=RuntimeError("boom"))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("deny", out)
+        self.assertIn("couldn't check", json.loads(out)["systemMessage"])
+
+    def test_off_switch(self):
+        os.environ["SOURCEMATCH_HOOK"] = "off"
+        try:
+            rc, out, sc = self._run_main({"tool_name": "Bash", "tool_input": {"command": "pip install x"}})
+        finally:
+            os.environ.pop("SOURCEMATCH_HOOK")
+        self.assertEqual(out, "")
+        sc.assert_not_called()
 
 
 class TestRequirements(unittest.TestCase):

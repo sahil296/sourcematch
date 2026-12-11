@@ -31,7 +31,10 @@ Both need [uv](https://docs.astral.sh/uv/getting-started/installation/): `curl -
 
 > *"Is it safe to add `httpx`?"* · *"Check the dependencies of this project."* · *"Is `colourama` legit?"*
 
-In Claude Code, the plugin also has Claude check packages on its own before it installs them.
+**Automatic protection in Claude Code.** Every time the agent runs `pip install`, `uv add`, `poetry add`,
+`pipx install`, `uvx`, or installs from a requirements file, sourcematch checks the packages first and
+**blocks** known malware and releases that don't match their source. Unverified packages go through with a warning.
+Other commands are unaffected (about 20 ms). To switch it off, set `SOURCEMATCH_HOOK=off`.
 
 **In a terminal** (optional: `uv tool install git+https://github.com/sahil296/sourcematch`), run it in your project folder:
 

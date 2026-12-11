@@ -136,7 +136,12 @@ def cmd_setup(a) -> int:
     return run(remove=a.remove, dry_run=a.dry_run, only=a.only.split(",") if a.only else None)
 
 
-SUBCOMMANDS = {"setup": cmd_setup, "update": cmd_update, "stats": cmd_stats, "doctor": cmd_doctor,
+def cmd_hook(_a) -> int:
+    from .hook import main as hook_main
+    return hook_main()
+
+
+SUBCOMMANDS = {"hook": cmd_hook, "setup": cmd_setup, "update": cmd_update, "stats": cmd_stats, "doctor": cmd_doctor,
                "score": cmd_score}
 
 

@@ -2,7 +2,7 @@
 description: Vet Python dependencies for supply-chain attacks with the sourcematch tools. Use before adding, installing or upgrading a Python package (pip install, uv add, poetry add, editing requirements.txt or pyproject.toml), when reviewing a project's dependencies, or when asked whether a package is safe.
 ---
 
-Before a Python package is added or installed, check it with sourcematch:
+Installs that you run through the shell are checked automatically by a hook, which blocks malware. Use the tools for everything else: when a user asks whether a package is safe, when you're choosing between packages, or when reviewing a project:
 
 - One package: call `check_package` with its name (and version if pinned).
 - A whole project: call `check_project` with the project folder.
