@@ -43,27 +43,30 @@ CREATE INDEX IF NOT EXISTS idx_files_status ON files(status);
 
 
 class History:
-    _conns: dict[str, sqlite3.Connection] = {}
-    _lock = threading.Lock()  # MCP runs tool calls in parallel threads
+    """Scan history. One connection per thread (see intel.thread_connection)."""
 
     def __init__(self, path: str | Path | None = None):
         if path is None:
             from .rules import home
             path = home() / "history.db"
-        key = str(path)
-        if key not in History._conns:  # one shared connection per file per process
-            conn = sqlite3.connect(key, check_same_thread=False)
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.executescript(SCHEMA)
-            History._conns[key] = conn
-        self.conn = History._conns[key]
+        self.path = str(path)
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        from .intel import thread_connection
+        c = thread_connection(self.path, SCHEMA)
+        c.execute("PRAGMA foreign_keys = ON")
+        return c
 
     def save(self, report) -> int:
-        with History._lock:
+        try:
             return self._save(report)
+        except sqlite3.Error:
+            return -1  # history is a nice-to-have; never fail a check over it
 
     def _save(self, report) -> int:
-        cur = self.conn.cursor()
+        conn = self.conn
+        cur = conn.cursor()
         cur.execute("DELETE FROM scans WHERE package=? AND version=? AND wheel IS ?",
                     (report.package.lower(), report.version, report.wheel))
         cur.execute(
@@ -79,7 +82,7 @@ class History:
                 "INSERT INTO files (scan_id, path, status, risk, score, features) VALUES (?,?,?,?,?,?)",
                 (scan_id, f.path, f.status, f.risk, f.score,
                  json.dumps(f.features) if f.features else None))
-        self.conn.commit()
+        conn.commit()
         return scan_id
 
     def baseline(self, package: str, path: str, exclude_version: str) -> int:

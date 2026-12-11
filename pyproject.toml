@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sourcematch"
-version = "0.4.1"
+version = "0.4.2"
 description = "Verify that PyPI releases match their GitHub source - supply-chain attack detection, CLI + MCP server"
 readme = "README.md"
 license = "MIT"

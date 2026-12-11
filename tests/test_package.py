@@ -532,6 +532,43 @@ class TestInstallHook(unittest.TestCase):
         sc.assert_not_called()
 
 
+class TestConcurrencySafety(unittest.TestCase):
+    """Found live: parallel checks sharing one SQLite connection crashed with 'bad parameter
+    or other API misuse' on some Python builds, turning a malware hit into UNVERIFIED -
+    which the install hook lets through."""
+
+    def test_each_thread_gets_its_own_connection(self):
+        import threading
+        conns = []
+        def grab():
+            conns.append(id(intel.Cache().db))
+        ts = [threading.Thread(target=grab) for _ in range(4)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        self.assertEqual(len(set(conns)), 4)
+
+    def test_broken_cache_cannot_hide_malware(self):
+        import sqlite3
+        def boom(self):
+            raise sqlite3.ProgrammingError("bad parameter or other API misuse")
+        import urllib.error
+        err = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        with mock.patch.object(intel.Cache, "db", property(boom)), \
+             mock.patch.object(core, "pypi_meta", side_effect=err), \
+             mock.patch.object(intel, "_post_json", return_value=OSV_MALWARE):
+            r = core.check("fakepkg")
+        self.assertEqual(r.verdict, "KNOWN_MALICIOUS")
+
+    def test_parallel_scan_under_load_has_no_false_unverified(self):
+        import urllib.error
+        err = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        names = [f"mal{i}" for i in range(40)]
+        with mock.patch.object(core, "pypi_meta", side_effect=err), \
+             mock.patch.object(intel, "_post_json", return_value=OSV_MALWARE), \
+             mock.patch("sourcematch.rules.auto_update"):
+            reports = core.scan(names, db_path=str(rules.home() / "history-load.db"), workers=8)
+        self.assertEqual({r.verdict for r in reports}, {"KNOWN_MALICIOUS"})
+
+
 class TestRequirements(unittest.TestCase):
     def test_parse(self):
         text = """# deps

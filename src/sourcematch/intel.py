@@ -30,33 +30,59 @@ OSV_TTL = 6 * 3600              # advisories change: refresh every 6h
 PROVENANCE_TTL = 30 * 24 * 3600  # attestations for a file never change
 
 
+def thread_connection(path: str, schema: str) -> sqlite3.Connection:
+    """One SQLite connection per thread. Some Python builds (sqlite3.threadsafety < 3, seen
+    on macOS) break with 'bad parameter or other API misuse' if threads share a connection."""
+    local = _local.__dict__.setdefault("conns", {})
+    if path not in local:
+        conn = sqlite3.connect(path, timeout=15)  # wait for other writers instead of failing
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")  # readers don't block the writer
+        except sqlite3.Error:
+            pass
+        conn.executescript(schema)
+        local[path] = conn
+    return local[path]
+
+
+_local = threading.local()
+
+
 class Cache:
-    _conns: dict[str, sqlite3.Connection] = {}  # one shared connection per file per process
-    _lock = threading.Lock()                     # MCP runs tool calls in parallel threads
+    """Local cache of threat-intel lookups. Purely an optimisation: any cache failure is
+    treated as a miss, so it can never turn a malware verdict into 'unverified'."""
+    SCHEMA = "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, fetched_at REAL);"
 
     def __init__(self):
-        path = str(home() / "cache.db")
-        if path not in Cache._conns:
-            conn = sqlite3.connect(path, check_same_thread=False)
-            conn.execute("CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT, fetched_at REAL)")
-            Cache._conns[path] = conn
-        self.db = Cache._conns[path]
+        self.path = str(home() / "cache.db")
+
+    @property
+    def db(self) -> sqlite3.Connection:
+        return thread_connection(self.path, self.SCHEMA)
 
     def get(self, key: str, ttl: float):
-        row = self.db.execute("SELECT value, fetched_at FROM cache WHERE key=?", (key,)).fetchone()
+        try:
+            row = self.db.execute("SELECT value, fetched_at FROM cache WHERE key=?", (key,)).fetchone()
+        except sqlite3.Error:
+            return None
         if row and time.time() - row[1] < ttl:
             return json.loads(row[0])
         return None
 
     def put(self, key: str, value) -> None:
-        with Cache._lock:
+        try:
             self.db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)", (key, json.dumps(value), time.time()))
             self.db.commit()
+        except sqlite3.Error:
+            pass
 
     def clear(self, prefix: str = "") -> int:
-        n = self.db.execute("DELETE FROM cache WHERE key LIKE ?", (prefix + "%",)).rowcount
-        self.db.commit()
-        return n
+        try:
+            n = self.db.execute("DELETE FROM cache WHERE key LIKE ?", (prefix + "%",)).rowcount
+            self.db.commit()
+            return n
+        except sqlite3.Error:
+            return 0
 
     def stats(self) -> dict:
         rows = self.db.execute("SELECT substr(key,1,instr(key,':')-1), COUNT(*), MAX(fetched_at) "

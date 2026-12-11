@@ -1,2 +1,2 @@
 """sourcematch - verify that PyPI releases match their GitHub source."""
-__version__ = "0.4.1"
+__version__ = "0.4.2"

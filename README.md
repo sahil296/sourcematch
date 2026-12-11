@@ -89,6 +89,9 @@ Everything runs on your machine. It's free, with no account and no API keys.
 ## Results
 
 Run on its own dependency tree: **24 of 28 packages verified, 0 problems.** The 4 left unverified are compiled packages.
+Against real malware: **39 of 40** packages sampled from [OpenSSF's malicious-packages](https://github.com/ossf/malicious-packages)
+database flagged, including typo-squats of `requests`, `pandas` and `tensorflow`. The one miss exposed a
+threading bug (fixed in 0.4.2); run `python tests/known_malware.py` to measure it yourself.
 Detection tests: **0 false alarms across ~9,500 real-world files**, and every attack caught in the
 randomized and hand-written attack suites ([tests/](tests/)).
 
@@ -102,6 +105,7 @@ python tests/holdout_attacks.py     # hand-written attacks
 python tests/fuzz_lab.py            # random attacks, new seed each run
 python tests/real_world_fp.py       # false alarms on real packages
 python tests/test_mcp.py            # MCP server end to end
+python tests/known_malware.py       # real malware from OpenSSF's database
 ```
 
 **Layout:** the tool is in `src/`, the tests are in `tests/`, and the Claude Code plugin is in `plugin/`.
