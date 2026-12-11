@@ -364,7 +364,7 @@ def verdict(report: Report) -> str:
     if report.findings:
         return "MISMATCH"
     if report.error:
-        return "ERROR"
+        return "UNVERIFIED"
     if any(f.risk == "high" for f in report.files):
         return "MISMATCH"
     if any(f.status in ("MODIFIED", "NOT_IN_SOURCE") for f in report.files):
@@ -494,6 +494,60 @@ def check_local(wheel_file: Path, repo: str, tag: str) -> Report:
 REQ_LINE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(?:==\s*([A-Za-z0-9.+!_-]+))?")
 
 
+def parse_pyproject(text: str) -> list[str]:
+    """[project].dependencies (PEP 621) and [tool.poetry.dependencies] -> specs."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        return []
+    data = tomllib.loads(text)
+    lines = list(data.get("project", {}).get("dependencies", []))
+    poetry = data.get("tool", {}).get("poetry", {}).get("dependencies", {})
+    for name, v in poetry.items():
+        if name.lower() == "python":
+            continue
+        pin = v if isinstance(v, str) else (v.get("version", "") if isinstance(v, dict) else "")
+        lines.append(f"{name}=={pin}" if re.fullmatch(r"\d[\w.]*", pin or "") else name)
+    return parse_requirements("\n".join(lines))
+
+
+def find_project_deps(folder: str | Path = ".") -> tuple[str | None, list[str]]:
+    """What should we check in this folder? Prefer the installed tree of a local virtualenv
+    (complete, exact versions, includes transitive deps), then requirements.txt, then pyproject."""
+    folder = Path(folder).expanduser()
+    for venv in (".venv", "venv", "env"):
+        py = folder / venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if py.exists():
+            return f"{venv}/ (installed packages)", installed_packages(str(py))
+    req = folder / "requirements.txt"
+    if req.exists():
+        return "requirements.txt", parse_requirements(req.read_text())
+    pp = folder / "pyproject.toml"
+    if pp.exists():
+        deps = parse_pyproject(pp.read_text())
+        if deps:
+            return "pyproject.toml", deps
+    return None, []
+
+
+SKIP_INSTALLED = {"pip", "setuptools", "wheel", "sourcematch"}
+
+
+def installed_packages(python: str | None = None) -> list[str]:
+    """Every package installed in a Python environment, as name==version.
+    Default: the active virtualenv ($VIRTUAL_ENV), else this interpreter."""
+    if python is None and os.environ.get("VIRTUAL_ENV"):
+        venv = Path(os.environ["VIRTUAL_ENV"])
+        python = str(venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+    python = python or sys.executable
+    code = ("import importlib.metadata as m, json;"
+            "print(json.dumps(sorted({(d.metadata['Name'] or '', d.version) for d in m.distributions()})))")
+    out = subprocess.run([python, "-c", code], capture_output=True, text=True, timeout=60,
+                         stdin=subprocess.DEVNULL, check=True).stdout
+    return [f"{n}=={v}" for n, v in json.loads(out)
+            if n and n.lower().replace("_", "-") not in SKIP_INSTALLED]
+
+
 def parse_requirements(text: str) -> list[str]:
     """requirements.txt -> ['name==1.2', 'other'] (unpinned -> latest). Skips comments/options/URLs."""
     out = []
@@ -513,14 +567,25 @@ def report_dict(r: Report) -> dict:
     return d
 
 
-def scan(specs: list[str], use_intel: bool = True, db_path: str | None = None) -> list[Report]:
-    """Check many packages; never raises for one bad package."""
-    reports = []
-    for spec in specs:
-        try:
-            reports.append(check(spec, use_intel=use_intel))
-        except Exception as e:
-            reports.append(Report(package=spec, version="?", verdict="ERROR", error=str(e)))
+def _check_safe(spec: str, use_intel: bool) -> Report:
+    try:
+        return check(spec, use_intel=use_intel)
+    except Exception as e:
+        return Report(package=spec.partition("==")[0], version=spec.partition("==")[2] or "?",
+                      verdict="UNVERIFIED", error=str(e))
+
+
+def scan(specs: list[str], use_intel: bool = True, db_path: str | None = None,
+         workers: int = 8) -> list[Report]:
+    """Check many packages in parallel (the work is network-bound); results keep input order.
+    Never raises for one bad package."""
+    if use_intel:
+        from .rules import auto_update
+        auto_update()  # at most once a day, 5 s cap, silent on failure
+    specs = list(dict.fromkeys(specs))  # de-duplicate, keep order
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(specs)))) as pool:
+        reports = list(pool.map(lambda s: _check_safe(s, use_intel), specs))
     if db_path:
         from .db import History
         hist = History(db_path)

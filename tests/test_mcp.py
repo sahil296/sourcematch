@@ -15,7 +15,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 EXPECTED_TOOLS = {"check_package", "check_requirements", "score_code", "check_local_wheel",
-                  "lookup_advisories", "scan_history", "update_sources", "diagnose_network"}
+                  "lookup_advisories", "scan_history", "update_sources", "diagnose_network", "check_project"}
 
 
 def payload(result) -> dict:
@@ -62,7 +62,7 @@ async def main() -> int:
             check("check_requirements", r["summary"].get("MATCH") == 2, str(r["summary"]))
 
             r = payload(await s.call_tool("check_package", {"name": "this-package-does-not-exist-zz9"}))
-            check("unknown package -> ERROR, not crash", r["verdict"] == "ERROR", (r["error"] or "")[:60])
+            check("unknown package -> UNVERIFIED, not crash", r["verdict"] == "UNVERIFIED", (r["error"] or "")[:60])
 
             trojan = os.environ.get("TROJAN_WHEEL")
             if trojan:
@@ -70,6 +70,13 @@ async def main() -> int:
                     "wheel_path": trojan, "repo_url": "https://github.com/psf/requests", "tag": "v2.34.2"}))
                 check("check_local_wheel catches trojan", r["verdict"] == "MISMATCH",
                       f"{len(r['flagged_files'])} flagged")
+
+            import tempfile, pathlib
+            proj = pathlib.Path(tempfile.mkdtemp())
+            (proj / "requirements.txt").write_text("flask==3.1.3\nidna\n")
+            r = payload(await s.call_tool("check_project", {"path": str(proj)}))
+            check("check_project finds requirements.txt", r.get("source") == "requirements.txt"
+                  and r["summary"].get("MATCH") == 2, str(r.get("summary")))
 
             r = payload(await s.call_tool("scan_history", {"limit": 5}))
             check("scan_history records scans", r["stats"]["scans"] >= 3, str(r["stats"]["by_verdict"]))

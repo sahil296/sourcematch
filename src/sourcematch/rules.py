@@ -14,6 +14,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+import time
 import urllib.request
 from importlib.resources import files
 from pathlib import Path
@@ -90,6 +92,39 @@ def status() -> dict:
             "bundled_version": bundled()["version"], "source": DEFAULT_RULES_URL}
 
 
+_auto_lock = threading.Lock()
+AUTO_UPDATE_EVERY = 24 * 3600
+
+
+def auto_update(max_age: float = AUTO_UPDATE_EVERY) -> dict | None:
+    """Check for newer rules at most once a day. Quiet, quick (5 s cap) and never raises:
+    an offline laptop just keeps using the rules it has.
+    Opt out with SOURCEMATCH_NO_AUTOUPDATE=1."""
+    if os.environ.get("SOURCEMATCH_NO_AUTOUPDATE"):
+        return None
+    with _auto_lock:
+        state_file = home() / "state.json"
+        try:
+            state = json.loads(state_file.read_text())
+        except (OSError, ValueError):
+            state = {}
+        if time.time() - state.get("rules_checked_at", 0) < max_age:
+            return None
+        state["rules_checked_at"] = time.time()  # record the attempt even if it fails
+        try:
+            state_file.write_text(json.dumps(state))
+        except OSError:
+            pass
+        try:
+            r = update_rules(timeout=5)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        if r.get("changed"):
+            from . import features
+            features.reload()
+        return r
+
+
 def update_rules(url: str = DEFAULT_RULES_URL, timeout: int = 20) -> dict:
     if not url.startswith("https://"):
         return {"ok": False, "error": "rules URL must be https"}
@@ -112,5 +147,6 @@ def update_rules(url: str = DEFAULT_RULES_URL, timeout: int = 20) -> dict:
     with os.fdopen(fd, "w") as f:
         json.dump(d, f, indent=2)
     os.replace(tmp, home() / "rules.json")  # atomic
-    return {"ok": True, "changed": True, "version": d["version"], "previous": current,
-            "note": "restart sourcematch / the MCP server to load new rules"}
+    from . import features
+    features.reload()  # live: the very next check uses the new rules
+    return {"ok": True, "changed": True, "version": d["version"], "previous": current}

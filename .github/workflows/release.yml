@@ -1,0 +1,42 @@
+name: release
+# Push a tag like v0.3.0 -> tests run -> sourcematch.mcpb is built, signed with
+# build provenance, and attached to a GitHub Release for one-click install.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write       # create the release
+  id-token: write       # sign the provenance attestation
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag must match every version in the repo
+        run: |
+          pip install .
+          python tests/test_package.py TestVersions
+          test "v$(python -c 'import sourcematch; print(sourcematch.__version__)')" = "${GITHUB_REF_NAME}"
+      - name: Tests
+        run: |
+          python tests/test_package.py
+          python tests/holdout_attacks.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build the Claude Desktop bundle
+        run: npx -y @anthropic-ai/mcpb@2.1.2 pack . sourcematch.mcpb
+      - name: Sign build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: sourcematch.mcpb
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" sourcematch.mcpb --title "${GITHUB_REF_NAME}" --generate-notes

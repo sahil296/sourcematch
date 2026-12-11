@@ -99,7 +99,7 @@ class TestMalwareFromGithubAdvisories(unittest.TestCase):
         with mock.patch.object(core, "pypi_meta", side_effect=err), \
              mock.patch.object(intel, "_post_json", return_value={"vulns": []}):
             r = core.check("typo-pkg-zz")
-        self.assertEqual(r.verdict, "ERROR")
+        self.assertEqual(r.verdict, "UNVERIFIED")
 
 
 class TestGitSubprocess(unittest.TestCase):
@@ -258,6 +258,126 @@ class TestLayoutAndTags(unittest.TestCase):
         out = "x\trefs/tags/a-1.0\nx\trefs/tags/b-1.0\n"
         with mock.patch.object(core, "run_git", return_value=out):
             self.assertIsNone(core.find_tag("r", "pkg", "1.0"))
+
+
+class TestProjectAutoDetect(unittest.TestCase):
+    def test_pyproject_pep621_and_poetry(self):
+        text = """
+[project]
+dependencies = ["requests>=2", "flask==3.1.3", "rich[jupyter]"]
+[tool.poetry.dependencies]
+python = "^3.11"
+httpx = "0.27.0"
+click = {version = "^8"}
+"""
+        try:
+            import tomllib  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest("tomllib needs Python 3.11+")
+        self.assertEqual(core.parse_pyproject(text), ["requests", "flask==3.1.3", "rich", "httpx==0.27.0", "click"])
+
+    def test_prefers_venv_then_requirements_then_pyproject(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "pyproject.toml").write_text('[project]\ndependencies = ["flask"]\n')
+        if sys.version_info >= (3, 11):
+            self.assertEqual(core.find_project_deps(d), ("pyproject.toml", ["flask"]))
+        (d / "requirements.txt").write_text("requests==2.32.3\n")
+        self.assertEqual(core.find_project_deps(d), ("requirements.txt", ["requests==2.32.3"]))
+        venv_py = d / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        venv_py.parent.mkdir(parents=True)
+        venv_py.symlink_to(sys.executable)
+        source, specs = core.find_project_deps(d)
+        self.assertTrue(source.startswith(".venv"))
+        self.assertTrue(specs and all("==" in s for s in specs))
+
+    def test_installed_packages_lists_this_env(self):
+        specs = core.installed_packages(sys.executable)
+        names = {s.split("==")[0].lower() for s in specs}
+        self.assertIn("mcp", names)          # a real dependency
+        self.assertNotIn("pip", names)       # tooling is skipped
+
+    def test_parallel_scan_keeps_order_and_dedupes(self):
+        import time as _t
+        def fake(spec, use_intel=True):
+            _t.sleep(0.05 if spec == "a" else 0)
+            return core.Report(package=spec, version="1", verdict="MATCH")
+        with mock.patch.object(core, "check", side_effect=fake):
+            out = core.scan(["a", "b", "a", "c"], use_intel=False)
+        self.assertEqual([r.package for r in out], ["a", "b", "c"])
+
+    def test_one_crash_does_not_sink_the_scan(self):
+        def fake(spec, use_intel=True):
+            if spec == "bad":
+                raise RuntimeError("boom")
+            return core.Report(package=spec, version="1", verdict="MATCH")
+        with mock.patch.object(core, "check", side_effect=fake):
+            out = core.scan(["ok", "bad"], use_intel=False)
+        self.assertEqual([r.verdict for r in out], ["MATCH", "UNVERIFIED"])
+
+
+class TestAutoUpdate(unittest.TestCase):
+    def setUp(self):
+        (rules.home() / "state.json").unlink(missing_ok=True)
+        (rules.home() / "rules.json").unlink(missing_ok=True)
+        os.environ.pop("SOURCEMATCH_NO_AUTOUPDATE", None)
+
+    def tearDown(self):
+        (rules.home() / "rules.json").unlink(missing_ok=True)
+        from sourcematch import features
+        features.reload()
+
+    def test_checks_at_most_once_a_day(self):
+        with mock.patch.object(rules, "update_rules", return_value={"ok": True, "changed": False}) as up:
+            rules.auto_update()
+            rules.auto_update()
+        self.assertEqual(up.call_count, 1)
+
+    def test_opt_out(self):
+        os.environ["SOURCEMATCH_NO_AUTOUPDATE"] = "1"
+        with mock.patch.object(rules, "update_rules") as up:
+            self.assertIsNone(rules.auto_update())
+        up.assert_not_called()
+        os.environ.pop("SOURCEMATCH_NO_AUTOUPDATE")
+
+    def test_offline_never_raises(self):
+        with mock.patch.object(rules, "update_rules", side_effect=OSError("offline")):
+            self.assertFalse(rules.auto_update()["ok"])
+
+    def test_new_rules_apply_without_restart(self):
+        """A rule pushed to GitHub must change detection in an already-running server."""
+        from sourcematch import features
+        code = b"open('/opt/corp/secret.vault').read()"
+        self.assertEqual(features.extract(code)["sensitive_strings"], 0)
+        newer = rules.bundled()
+        newer["version"] = 99
+        newer["sensitive_patterns"] = newer["sensitive_patterns"] + [r"\.vault$"]
+
+        class R:
+            def __init__(self, b): self.b = b
+            def read(self, n=-1): return self.b
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+
+        with mock.patch("sourcematch.net.urlopen", return_value=R(json.dumps(newer).encode())):
+            r = rules.auto_update()
+        self.assertTrue(r["changed"])
+        self.assertEqual(features.extract(code)["sensitive_strings"], 1)
+
+
+class TestVersions(unittest.TestCase):
+    def test_every_version_matches(self):
+        """pyproject, package, Claude Desktop bundle, Claude Code plugin and the plugin's
+        pinned install tag must all agree, or users get a different version than advertised."""
+        import re as _re
+        import sourcematch
+        root = Path(__file__).resolve().parent.parent
+        v = sourcematch.__version__
+        pyproject = _re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), _re.M).group(1)
+        manifest = json.loads((root / "manifest.json").read_text())["version"]
+        plugin = json.loads((root / "plugin/.claude-plugin/plugin.json").read_text())["version"]
+        mcp_args = json.loads((root / "plugin/.mcp.json").read_text())["mcpServers"]["sourcematch"]["args"]
+        pinned = next(a for a in mcp_args if a.startswith("git+")).rsplit("@v", 1)[1]
+        self.assertEqual({pyproject, manifest, plugin, pinned}, {v})
 
 
 class TestRequirements(unittest.TestCase):

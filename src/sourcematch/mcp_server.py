@@ -14,13 +14,13 @@ from .core import check_local, parse_requirements, report_dict, scan
 from .features import extract, suspicion_score
 
 INSTRUCTIONS = """sourcematch checks Python (PyPI) packages for supply-chain attacks.
-Use check_package BEFORE recommending or installing a dependency, and check_requirements
-for a whole requirements.txt. Verdicts:
+Use check_package BEFORE recommending or installing a dependency; check_project to audit
+a whole project folder (its .venv, requirements.txt or pyproject.toml). Verdicts:
   MATCH            release matches its GitHub source - good
   MINOR_DIFFS      small explained differences - fine
   MISMATCH         release contains code NOT in its source, or a provenance conflict - do not install, show the findings
   KNOWN_MALICIOUS  listed as malware by OSV/OpenSSF - never install
-  ERROR            could not verify (no repo/tag, compiled-only package, network) - say it is UNVERIFIED, not safe
+  UNVERIFIED       could not be checked (no repo/tag, compiled-only package, network) - say so; it is not proof of safety
 Known vulnerabilities (CVEs) are reported separately from the verdict.
 score_code rates a code snippet 0-100 for malicious behaviour (>=40 = suspicious)."""
 
@@ -71,12 +71,42 @@ def check_requirements(requirements_text: str) -> dict:
     if len(specs) > 50:
         return {"error": f"{len(specs)} packages - send at most 50 per call"}
     reports = [compact(r) for r in scan(specs, db_path=str(home() / "history.db"))]
-    order = {"KNOWN_MALICIOUS": 0, "MISMATCH": 1, "ERROR": 2, "MINOR_DIFFS": 3, "MATCH": 4}
-    reports.sort(key=lambda r: order.get(r["verdict"], 9))
+    return summarize(reports)
+
+
+ORDER = {"KNOWN_MALICIOUS": 0, "MISMATCH": 1, "UNVERIFIED": 2, "MINOR_DIFFS": 3, "MATCH": 4}
+
+
+def summarize(reports: list[dict], **extra) -> dict:
+    reports.sort(key=lambda r: ORDER.get(r["verdict"], 9))
     summary: dict[str, int] = {}
     for r in reports:
         summary[r["verdict"]] = summary.get(r["verdict"], 0) + 1
-    return {"summary": summary, "packages": reports}
+    # problems in full; verified packages as one short line each, to keep the answer small
+    return {**extra, "summary": summary,
+            "problems": [r for r in reports if r["verdict"] in ("KNOWN_MALICIOUS", "MISMATCH")],
+            "unverified": [{"package": r["package"], "version": r["version"], "why": r["error"]}
+                           for r in reports if r["verdict"] == "UNVERIFIED"],
+            "verified": [f"{r['package']}=={r['version']}" for r in reports
+                         if r["verdict"] in ("MATCH", "MINOR_DIFFS")]}
+
+
+@mcp.tool(annotations=READ)
+def check_project(path: str) -> dict:
+    """Audit a whole Python project folder on this computer. Uses its virtualenv
+    (.venv/venv - the exact installed tree, including transitive dependencies) if present,
+    else requirements.txt, else pyproject.toml. Checks up to 60 packages in parallel."""
+    from .core import find_project_deps
+    from .rules import home
+    source, specs = find_project_deps(path)
+    if not specs:
+        return {"error": f"no .venv, requirements.txt or pyproject.toml dependencies found in {path}"}
+    note = None
+    if len(specs) > 60:
+        note = f"{len(specs)} packages found; checked the first 60. Call again with check_requirements for the rest."
+        specs = specs[:60]
+    reports = [compact(r) for r in scan(specs, db_path=str(home() / "history.db"))]
+    return summarize(reports, source=source, **({"note": note} if note else {}))
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))

@@ -21,26 +21,37 @@ from collections import Counter
 
 from .rules import load_rules
 
-_R = load_rules()
-SHELL_CALLS = set(_R["shell_calls"])
-NET_CALLS = set(_R["net_calls"])
-FETCH_CALLS = set(_R["fetch_calls"])
-ADDRESS_ARG = dict(_R["address_arg"])          # which positional arg is the DESTINATION, per sink
-TRACKED_CTORS = set(_R["tracked_ctors"])       # s = socket.socket(); s.connect(...)
-NET_MODULES = set(_R["net_modules"])
-OBF_MODULES = set(_R["obf_modules"])
-SAFE_BUILTINS = set(_R["safe_builtins"])       # data-only builtins: literals + these = "embedded"
 EXEC_CALLS = {"exec", "eval"}
 
 
-def _rx(key: str) -> re.Pattern:
-    return re.compile("|".join(f"(?:{p})" for p in _R[key]), re.I)
+def _rx(r: dict, key: str) -> re.Pattern:
+    return re.compile("|".join(f"(?:{p})" for p in r[key]), re.I)
 
 
-SENSITIVE_RE = _rx("sensitive_patterns")
-EXFIL_HOST_RE = _rx("exfil_host_patterns")
-DOWNLOADER_RE = _rx("downloader_patterns")
-PERSIST_RE = _rx("persist_patterns")
+def apply_rules(r: dict) -> None:
+    """Install a rule set. Module-level names are read at call time, so swapping them
+    takes effect immediately - no restart needed after an automatic update."""
+    global SHELL_CALLS, NET_CALLS, FETCH_CALLS, ADDRESS_ARG, TRACKED_CTORS, NET_MODULES
+    global OBF_MODULES, SAFE_BUILTINS, SENSITIVE_RE, EXFIL_HOST_RE, DOWNLOADER_RE, PERSIST_RE
+    SHELL_CALLS = set(r["shell_calls"])
+    NET_CALLS = set(r["net_calls"])
+    FETCH_CALLS = set(r["fetch_calls"])
+    ADDRESS_ARG = dict(r["address_arg"])        # which positional arg is the DESTINATION, per sink
+    TRACKED_CTORS = set(r["tracked_ctors"])     # s = socket.socket(); s.connect(...)
+    NET_MODULES = set(r["net_modules"])
+    OBF_MODULES = set(r["obf_modules"])
+    SAFE_BUILTINS = set(r["safe_builtins"])     # data-only builtins: literals + these = "embedded"
+    SENSITIVE_RE = _rx(r, "sensitive_patterns")
+    EXFIL_HOST_RE = _rx(r, "exfil_host_patterns")
+    DOWNLOADER_RE = _rx(r, "downloader_patterns")
+    PERSIST_RE = _rx(r, "persist_patterns")
+
+
+def reload() -> None:
+    apply_rules(load_rules())
+
+
+reload()
 URL_RE = re.compile(rb"https?://[^\s'\"]+")
 IP_RE = re.compile(rb"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 

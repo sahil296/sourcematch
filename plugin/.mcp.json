@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "sourcematch": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/sahil296/sourcematch@v0.3.0", "sourcematch-mcp"]
+    }
+  }
+}

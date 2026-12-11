@@ -1,0 +1,15 @@
+{
+  "name": "sourcematch",
+  "description": "Supply-chain security for Python dependencies",
+  "owner": {
+    "name": "Sahil Navin",
+    "url": "https://github.com/sahil296"
+  },
+  "plugins": [
+    {
+      "name": "sourcematch",
+      "source": "./plugin",
+      "description": "Check that Python packages match their GitHub source, aren't known malware, and were built by signed CI - before you install them."
+    }
+  ]
+}
