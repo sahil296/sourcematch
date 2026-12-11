@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 test_mcp.py - end-to-end: start `sourcematch-mcp` as a real subprocess and talk to it
-over stdio with the official MCP client, the same way Claude Desktop does.
+over stdio with the official MCP client, the same way Claude Code does.
 
     python3 tests/test_mcp.py
 """

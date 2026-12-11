@@ -22,7 +22,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Claude Desktop bundle and Claude Code plugin are valid
-        run: |
-          npx -y @anthropic-ai/mcpb@2.1.2 validate manifest.json
-          npx -y @anthropic-ai/claude-code plugin validate .
+      - name: Claude Code plugin is valid
+        run: npx -y @anthropic-ai/claude-code plugin validate .

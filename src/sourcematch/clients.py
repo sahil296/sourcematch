@@ -1,0 +1,216 @@
+"""
+clients.py - `sourcematch setup`: register the MCP server with every AI assistant on this machine.
+
+Each assistant is configured the way it prefers:
+  * its own CLI when it has one (claude / codex / gemini `mcp add`) - it knows its format best
+  * otherwise a careful merge of its JSON config: backup first, never overwrite a file we
+    can't parse, only our own "sourcematch" entry is touched, re-running is a no-op.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from . import __version__
+
+NAME = "sourcematch"
+REPO = "https://github.com/sahil296/sourcematch"
+
+
+def server_command() -> list[str]:
+    """How every assistant should start the server. Absolute paths, because GUI apps
+    (Cursor, Claude Desktop, VS Code) don't get your shell's PATH."""
+    uvx = shutil.which("uvx")
+    if uvx:
+        return [uvx, "--from", f"git+{REPO}@v{__version__}", "sourcematch-mcp"]
+    exe = Path(sys.executable).parent / ("sourcematch-mcp.exe" if os.name == "nt" else "sourcematch-mcp")
+    if exe.exists() and "cache" not in exe.parts and "uv" not in exe.parts:
+        return [str(exe)]
+    raise RuntimeError("uv is needed: install it with `curl -LsSf https://astral.sh/uv/install.sh | sh`, then run setup again")
+
+
+def _home() -> Path:
+    return Path.home()
+
+
+def _app_support(*parts: str) -> Path:
+    """Per-OS application config folder."""
+    if sys.platform == "darwin":
+        return _home().joinpath("Library", "Application Support", *parts)
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA", _home() / "AppData" / "Roaming")).joinpath(*parts)
+    return Path(os.environ.get("XDG_CONFIG_HOME", _home() / ".config")).joinpath(*parts)
+
+
+# ---------------------------------------------------------------- JSON config files
+
+def _merge_json(path: Path, key: str, entry: dict | None, dry: bool) -> str:
+    """Set (or with entry=None, delete) path[key]["sourcematch"]. Returns a status word."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except ValueError:
+            return f"skipped: {path} isn't plain JSON (has comments?), left untouched"
+        if not isinstance(data, dict):
+            return f"skipped: unexpected format in {path}"
+    else:
+        if entry is None:
+            return "not configured"
+        data = {}
+    servers = data.setdefault(key, {})
+    if entry is None:
+        if NAME not in servers:
+            return "not configured"
+        if not dry:
+            servers.pop(NAME)
+    else:
+        if servers.get(NAME) == entry:
+            return "already set up"
+        if not dry:
+            servers[NAME] = entry
+    if dry:
+        return "would remove" if entry is None else "would add"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        backup = path.with_name(path.name + ".sourcematch-backup")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+    return "removed" if entry is None else "added"
+
+
+def _with_path(status: str, path: Path) -> str:
+    return status if str(path) in status else f"{status} ({path})"
+
+
+def _std_entry(cmd: list[str]) -> dict:
+    return {"command": cmd[0], "args": cmd[1:]}
+
+
+def _run(argv: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+
+
+# ---------------------------------------------------------------- assistants
+
+@dataclass
+class Client:
+    name: str
+    detect: Callable[[], bool]
+    install: Callable[[list[str], bool], str]
+    remove: Callable[[bool], str]
+    note: str = ""
+
+
+def _json_client(name: str, path: Callable[[], Path], key: str = "mcpServers",
+                 entry: Callable[[list[str]], dict] = _std_entry, folder: Callable[[], Path] | None = None,
+                 note: str = "") -> Client:
+    return Client(
+        name=name,
+        detect=lambda: (folder or (lambda: path().parent))().exists(),
+        install=lambda cmd, dry: _with_path(_merge_json(path(), key, entry(cmd), dry), path()),
+        remove=lambda dry: _with_path(_merge_json(path(), key, None, dry), path()),
+        note=note,
+    )
+
+
+def _cli_client(name: str, exe: str, add: Callable[[str, list[str]], list[str]],
+                rm: Callable[[str], list[str]], listing: Callable[[str], list[str]], note: str = "") -> Client:
+    def present(binary: str) -> bool:
+        out = _run(listing(binary))
+        return out.returncode == 0 and NAME in out.stdout + out.stderr
+
+    def install(cmd: list[str], dry: bool) -> str:
+        binary = shutil.which(exe)
+        if dry:
+            return "would add (via `%s mcp add`)" % exe
+        if present(binary):
+            _run(rm(binary))  # replace, so a re-run refreshes the pinned version
+        r = _run(add(binary, cmd))
+        return "added" if r.returncode == 0 else f"failed: {(r.stderr or r.stdout).strip()[:160]}"
+
+    def remove(dry: bool) -> str:
+        binary = shutil.which(exe)
+        if not present(binary):
+            return "not configured"
+        if dry:
+            return "would remove"
+        r = _run(rm(binary))
+        return "removed" if r.returncode == 0 else f"failed: {(r.stderr or r.stdout).strip()[:160]}"
+
+    return Client(name=name, detect=lambda: shutil.which(exe) is not None, install=install, remove=remove, note=note)
+
+
+def _claude_plugin_installed() -> bool:
+    try:
+        s = json.loads((_home() / ".claude" / "settings.json").read_text())
+        return any(k.startswith(f"{NAME}@") for k in (s.get("enabledPlugins") or {}))
+    except (OSError, ValueError):
+        return False
+
+
+def clients() -> list[Client]:
+    claude_cli = _cli_client(
+        "Claude Code", "claude",
+        add=lambda b, cmd: [b, "mcp", "add", "--scope", "user", NAME, "--", *cmd],
+        rm=lambda b: [b, "mcp", "remove", "--scope", "user", NAME],
+        listing=lambda b: [b, "mcp", "get", NAME])
+    plugin_aware = Client(
+        name="Claude Code",
+        detect=claude_cli.detect,
+        install=lambda cmd, dry: ("already installed as a plugin" if _claude_plugin_installed()
+                                  else claude_cli.install(cmd, dry)),
+        remove=claude_cli.remove)
+    return [
+        plugin_aware,
+        _cli_client("Codex (CLI, IDE extension, ChatGPT app)", "codex",
+                    add=lambda b, cmd: [b, "mcp", "add", NAME, "--", *cmd],
+                    rm=lambda b: [b, "mcp", "remove", NAME],
+                    listing=lambda b: [b, "mcp", "list"]),
+        _cli_client("Gemini CLI", "gemini",
+                    add=lambda b, cmd: [b, "mcp", "add", "--scope", "user", NAME, cmd[0], "--", *cmd[1:]],
+                    rm=lambda b: [b, "mcp", "remove", "--scope", "user", NAME],
+                    listing=lambda b: [b, "mcp", "list"]),
+        _json_client("Cursor", lambda: _home() / ".cursor" / "mcp.json"),
+        _json_client("Windsurf", lambda: _home() / ".codeium" / "windsurf" / "mcp_config.json"),
+        _json_client("VS Code (Copilot)", lambda: _app_support("Code", "User", "mcp.json"), key="servers",
+                     entry=lambda cmd: {"type": "stdio", **_std_entry(cmd)}),
+        _json_client("Claude Desktop", lambda: _app_support("Claude", "claude_desktop_config.json")),
+    ]
+
+
+def run(remove: bool = False, dry_run: bool = False, only: list[str] | None = None) -> int:
+    try:
+        cmd = None if remove else server_command()
+    except RuntimeError as e:
+        print(f"✘ {e}")
+        return 1
+    found = 0
+    for cl in clients():
+        if only and not any(o.lower() in cl.name.lower() for o in only):
+            continue
+        if not cl.detect():
+            print(f"  –  {cl.name:<42} not installed")
+            continue
+        found += 1
+        try:
+            status = cl.remove(dry_run) if remove else cl.install(cmd, dry_run)
+        except Exception as e:  # one broken assistant must not stop the others
+            status = f"failed: {e}"
+        mark = "✘" if status.startswith("failed") or status.startswith("skipped") else "✔"
+        print(f"  {mark}  {cl.name:<42} {status}")
+    if not found:
+        print("No supported AI assistant found. Supported: Claude Code, Codex, Gemini CLI, Cursor, "
+              "Windsurf, VS Code, Claude Desktop.")
+        return 1
+    if not remove and not dry_run:
+        print("\nRestart any assistant that was open, then ask it: \"is requests safe to install?\"")
+    return 0

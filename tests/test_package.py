@@ -366,18 +366,76 @@ class TestAutoUpdate(unittest.TestCase):
 
 class TestVersions(unittest.TestCase):
     def test_every_version_matches(self):
-        """pyproject, package, Claude Desktop bundle, Claude Code plugin and the plugin's
-        pinned install tag must all agree, or users get a different version than advertised."""
+        """pyproject, package, Claude Code plugin and the plugin's pinned install tag must
+        all agree, or users get a different version than advertised."""
         import re as _re
         import sourcematch
         root = Path(__file__).resolve().parent.parent
         v = sourcematch.__version__
         pyproject = _re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text(), _re.M).group(1)
-        manifest = json.loads((root / "manifest.json").read_text())["version"]
         plugin = json.loads((root / "plugin/.claude-plugin/plugin.json").read_text())["version"]
         mcp_args = json.loads((root / "plugin/.mcp.json").read_text())["mcpServers"]["sourcematch"]["args"]
         pinned = next(a for a in mcp_args if a.startswith("git+")).rsplit("@v", 1)[1]
-        self.assertEqual({pyproject, manifest, plugin, pinned}, {v})
+        self.assertEqual({pyproject, plugin, pinned}, {v})
+
+
+class TestSetupSafety(unittest.TestCase):
+    """`sourcematch setup` edits other apps' config files - it must never damage them."""
+    CMD = ["/usr/bin/uvx", "--from", "git+https://github.com/x/y@v1", "sourcematch-mcp"]
+
+    def setUp(self):
+        from sourcematch import clients
+        self.c = clients
+        self.dir = Path(tempfile.mkdtemp())
+        self.f = self.dir / "mcp.json"
+
+    def test_keeps_other_servers_and_settings(self):
+        self.f.write_text(json.dumps({"prefs": {"a": 1}, "mcpServers": {"github": {"command": "npx"}}}))
+        self.assertEqual(self.c._merge_json(self.f, "mcpServers", self.c._std_entry(self.CMD), False), "added")
+        d = json.loads(self.f.read_text())
+        self.assertEqual(d["prefs"], {"a": 1})
+        self.assertEqual(sorted(d["mcpServers"]), ["github", "sourcematch"])
+        self.assertTrue((self.dir / "mcp.json.sourcematch-backup").exists())
+
+    def test_idempotent(self):
+        e = self.c._std_entry(self.CMD)
+        self.c._merge_json(self.f, "mcpServers", e, False)
+        before = self.f.read_text()
+        self.assertEqual(self.c._merge_json(self.f, "mcpServers", e, False), "already set up")
+        self.assertEqual(self.f.read_text(), before)
+
+    def test_never_touches_unparseable_file(self):
+        original = '{\n  // comment\n  "mcpServers": {}\n}\n'
+        self.f.write_text(original)
+        status = self.c._merge_json(self.f, "mcpServers", self.c._std_entry(self.CMD), False)
+        self.assertTrue(status.startswith("skipped"))
+        self.assertEqual(self.f.read_text(), original)
+
+    def test_dry_run_changes_nothing(self):
+        self.f.write_text('{"mcpServers": {}}')
+        self.assertEqual(self.c._merge_json(self.f, "mcpServers", {"command": "x"}, True), "would add")
+        self.assertEqual(self.f.read_text(), '{"mcpServers": {}}')
+        self.assertFalse((self.dir / "mcp.json.sourcematch-backup").exists())
+
+    def test_remove_only_ours(self):
+        self.f.write_text(json.dumps({"mcpServers": {"github": {}, "sourcematch": {}}}))
+        self.assertEqual(self.c._merge_json(self.f, "mcpServers", None, False), "removed")
+        self.assertEqual(json.loads(self.f.read_text())["mcpServers"], {"github": {}})
+        self.assertEqual(self.c._merge_json(self.f, "mcpServers", None, False), "not configured")
+
+    def test_missing_file_created_only_when_adding(self):
+        self.assertEqual(self.c._merge_json(self.f, "servers", None, False), "not configured")
+        self.assertFalse(self.f.exists())
+        self.c._merge_json(self.f, "servers", {"type": "stdio", "command": "x"}, False)
+        self.assertIn("sourcematch", json.loads(self.f.read_text())["servers"])
+
+    def test_registered_command_is_pinned_and_absolute(self):
+        with mock.patch.object(self.c.shutil, "which", return_value="/opt/bin/uvx"):
+            cmd = self.c.server_command()
+        import sourcematch
+        self.assertEqual(cmd, ["/opt/bin/uvx", "--from",
+                               f"git+https://github.com/sahil296/sourcematch@v{sourcematch.__version__}",
+                               "sourcematch-mcp"])
 
 
 class TestRequirements(unittest.TestCase):

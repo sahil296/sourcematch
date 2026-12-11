@@ -130,7 +130,14 @@ def cmd_score(a) -> int:
     return int(rc)
 
 
-SUBCOMMANDS = {"update": cmd_update, "stats": cmd_stats, "doctor": cmd_doctor, "score": cmd_score}
+def cmd_setup(a) -> int:
+    from .clients import run
+    print(("Removing sourcematch from" if a.remove else "Adding sourcematch to") + " your AI assistants...")
+    return run(remove=a.remove, dry_run=a.dry_run, only=a.only.split(",") if a.only else None)
+
+
+SUBCOMMANDS = {"setup": cmd_setup, "update": cmd_update, "stats": cmd_stats, "doctor": cmd_doctor,
+               "score": cmd_score}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -140,13 +147,19 @@ def main(argv: list[str] | None = None) -> int:
         if argv[0] == "score":
             ap.add_argument("files", nargs="+")
             ap.add_argument("-v", "--verbose", action="store_true")
+        if argv[0] == "setup":
+            ap.description = ("Add sourcematch to every AI assistant on this computer: Claude Code, Codex, "
+                              "Gemini CLI, Cursor, Windsurf, VS Code, Claude Desktop.")
+            ap.add_argument("--remove", action="store_true", help="remove it again")
+            ap.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+            ap.add_argument("--only", metavar="NAMES", help="comma-separated, e.g. cursor,codex")
         return SUBCOMMANDS[argv[0]](ap.parse_args(argv[1:]))
 
     ap = argparse.ArgumentParser(
         prog="sourcematch",
         description="Check that the Python packages you install match their source code on GitHub.",
         epilog="With no arguments, checks the project in the current folder.\n"
-               "Other commands: doctor (network check), stats, update, score FILE",
+               "Other commands: setup (add to your AI assistants), doctor, stats, update, score FILE",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("packages", nargs="*", help="package or package==version")
     ap.add_argument("-r", "--requirements", metavar="FILE", help="check a requirements file")

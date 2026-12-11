@@ -1,6 +1,6 @@
 {
   "name": "sourcematch",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Check that Python packages match their GitHub source, aren't known malware, and were built by signed CI - before you install them.",
   "author": {
     "name": "Sahil Navin",

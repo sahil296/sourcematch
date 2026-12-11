@@ -8,31 +8,32 @@ sourcematch checks it for you, in your terminal or right inside Claude.
 
 ## Install
 
-**Claude Code**: one command, installed straight from this repo:
+**Claude Code**:
 
 ```
 /plugin install sourcematch --marketplace sahil296/sourcematch
 ```
 
-Needs [uv](https://docs.astral.sh/uv/getting-started/installation/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`).
-
-**Claude Desktop**: download **[sourcematch.mcpb](https://github.com/sahil296/sourcematch/releases/latest/download/sourcematch.mcpb)** and double-click it.
-
-**Terminal**:
+**Every other AI assistant** (Codex, Cursor, VS Code, Gemini CLI, Windsurf, Claude Desktop) with one command:
 
 ```
-uv tool install git+https://github.com/sahil296/sourcematch
+uvx --from git+https://github.com/sahil296/sourcematch sourcematch setup
 ```
+
+It finds the assistants you have and adds sourcematch to each one, leaving their other settings alone.
+Then restart them. To undo it, run the same command with `--remove`; to preview, use `--dry-run`.
+
+Both need [uv](https://docs.astral.sh/uv/getting-started/installation/): `curl -LsSf https://astral.sh/uv/install.sh | sh`
 
 ## Use
 
-**In Claude**, just ask:
+**In your AI assistant**, just ask:
 
 > *"Is it safe to add `httpx`?"* · *"Check the dependencies of this project."* · *"Is `colourama` legit?"*
 
-With the Claude Code plugin, Claude also checks packages on its own before it installs them.
+In Claude Code, the plugin also has Claude check packages on its own before it installs them.
 
-**In a terminal**, run it in your project folder:
+**In a terminal** (optional: `uv tool install git+https://github.com/sahil296/sourcematch`), run it in your project folder:
 
 ```
 $ sourcematch
@@ -100,8 +101,10 @@ python tests/real_world_fp.py       # false alarms on real packages
 python tests/test_mcp.py            # MCP server end to end
 ```
 
-**Releasing:** bump the version (the tests check that every copy of it matches), then push a tag such as `v0.3.0`.
-GitHub Actions runs the tests, builds `sourcematch.mcpb`, signs it, and publishes the release.
+**Layout:** the tool is in `src/`, the tests are in `tests/`, and the Claude Code plugin is in `plugin/`.
+
+**Releasing:** bump the version in `pyproject.toml`, `src/sourcematch/__init__.py`, `plugin/.claude-plugin/plugin.json` and the tag pinned in
+`plugin/.mcp.json` (a test checks they all match). Then push a tag such as `v0.4.1`.
 
 **Updating detection rules:** edit [`rules.json`](src/sourcematch/rules.json), raise its `version`, add a matching case to
 `tests/holdout_attacks.py`, and push. Every install picks it up within a day.
