@@ -1,0 +1,21 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install ".[mcp]"
+      - run: python tests/test_package.py
+      - run: python tests/holdout_attacks.py
+      - run: python tests/fuzz_lab.py --rounds 3 --attacks 25   # random seed every run
+      - run: python tests/test_mcp.py
+      - run: python tests/real_world_fp.py --set unseen

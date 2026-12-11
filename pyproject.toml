@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sourcematch"
+version = "0.2.0"
+description = "Verify that PyPI releases match their GitHub source - supply-chain attack detection, CLI + MCP server"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Sahil Navin" }]
+keywords = ["supply-chain", "security", "pypi", "mcp", "malware-detection"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+  "Environment :: Console",
+]
+dependencies = []              # core is stdlib-only
+
+[project.optional-dependencies]
+mcp = ["mcp>=2,<3"]
+
+[project.scripts]
+sourcematch = "sourcematch.cli:main"
+sourcematch-mcp = "sourcematch.mcp_server:main"
+
+[project.urls]
+Source = "https://github.com/sahil296/sourcematch"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sourcematch"]

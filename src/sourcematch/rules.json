@@ -1,0 +1,141 @@
+{
+  "version": 1,
+  "updated": "2026-12-11",
+  "description": "sourcematch detection rules. Data only - no code. Pull newer versions with `sourcematch update`.",
+  "shell_calls": [
+    "commands.getoutput",
+    "os.execl",
+    "os.execlp",
+    "os.execv",
+    "os.execve",
+    "os.execvp",
+    "os.popen",
+    "os.posix_spawn",
+    "os.spawnl",
+    "os.spawnv",
+    "os.spawnve",
+    "os.system",
+    "pty.spawn",
+    "subprocess.Popen",
+    "subprocess.call",
+    "subprocess.check_call",
+    "subprocess.check_output",
+    "subprocess.getoutput",
+    "subprocess.getstatusoutput",
+    "subprocess.run"
+  ],
+  "net_calls": [
+    "aiohttp.request",
+    "ftplib.FTP",
+    "http.client.HTTPConnection",
+    "http.client.HTTPSConnection",
+    "httpx.get",
+    "httpx.post",
+    "httpx.put",
+    "httpx.request",
+    "requests.get",
+    "requests.patch",
+    "requests.post",
+    "requests.put",
+    "requests.request",
+    "smtplib.SMTP",
+    "socket.create_connection",
+    "socket.getaddrinfo",
+    "socket.gethostbyname",
+    "socket.gethostbyname_ex",
+    "socket.socket.connect",
+    "socket.socket.send",
+    "socket.socket.sendall",
+    "socket.socket.sendto",
+    "urllib.request.urlopen",
+    "urllib.request.urlretrieve",
+    "urllib.urlopen",
+    "urllib2.urlopen"
+  ],
+  "fetch_calls": [
+    "httpx.get",
+    "requests.get",
+    "urllib.request.urlopen",
+    "urllib.request.urlretrieve",
+    "urllib.urlopen",
+    "urllib.urlretrieve",
+    "urllib2.urlopen"
+  ],
+  "address_arg": {
+    "socket.socket.connect": 0,
+    "socket.socket.sendto": 1,
+    "socket.gethostbyname": 0,
+    "socket.gethostbyname_ex": 0,
+    "socket.getaddrinfo": 0,
+    "socket.create_connection": 0,
+    "urllib.request.urlopen": 0,
+    "urllib.urlopen": 0,
+    "urllib2.urlopen": 0,
+    "requests.get": 0,
+    "requests.post": 0,
+    "requests.put": 0,
+    "requests.patch": 0,
+    "httpx.get": 0,
+    "httpx.post": 0,
+    "httpx.put": 0,
+    "http.client.HTTPConnection": 0,
+    "http.client.HTTPSConnection": 0
+  },
+  "tracked_ctors": [
+    "socket.create_connection",
+    "socket.socket"
+  ],
+  "net_modules": [
+    "aiohttp",
+    "ftplib",
+    "http",
+    "httpx",
+    "requests",
+    "smtplib",
+    "socket",
+    "urllib",
+    "urllib2",
+    "urllib3"
+  ],
+  "obf_modules": [
+    "base64",
+    "binascii",
+    "bz2",
+    "codecs",
+    "lzma",
+    "marshal",
+    "zlib"
+  ],
+  "safe_builtins": [
+    "bin",
+    "bytearray",
+    "bytes",
+    "chr",
+    "compile",
+    "hex",
+    "int",
+    "join",
+    "len",
+    "list",
+    "map",
+    "ord",
+    "range",
+    "reversed",
+    "sorted",
+    "str",
+    "tuple",
+    "zip"
+  ],
+  "sensitive_patterns": [
+    "(\\.ssh|id_rsa|id_ed25519|\\.aws|credentials|\\.npmrc|\\.pypirc|\\.netrc|\\.git-credentials|discord|webhook|wallet|keychain|/etc/passwd|/etc/shadow|cookies|Login Data|Local State|\\.bash_history|\\.zsh_history|kube/config|\\.docker/config)"
+  ],
+  "exfil_host_patterns": [
+    "(pastebin|ngrok|transfer\\.sh|discord(app)?\\.com/api/webhooks|requestbin|pipedream|burpcollaborator|\\binteract\\.sh\\b|\\boast\\.(fun|pro|live|site|online|me)\\b)"
+  ],
+  "downloader_patterns": [
+    "(\\b(curl|wget|iwr|Invoke-WebRequest|certutil)\\b.*https?://|https?://.*\\|\\s*(ba|z|da)?sh\\b|\\|\\s*(ba|z)?sh\\b|\\bpowershell\\b.*-e(nc)?\\b)"
+  ],
+  "persist_patterns": [
+    "(\\.bashrc|\\.zshrc|\\.bash_profile|\\.zprofile|(^|/)\\.profile$|LaunchAgents|LaunchDaemons|crontab|/etc/cron|systemd/user|\\.config/autostart|Start Menu\\\\Programs\\\\Startup|CurrentVersion\\\\Run|site-packages.*\\.pth$|sitecustomize\\.py|usercustomize\\.py)"
+  ]
+}
