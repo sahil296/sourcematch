@@ -147,6 +147,7 @@ class InstallPlan:
         self.skipped: list[str] = []    # URLs, VCS, local paths: installed but not checkable here
         self.concerns: list[str] = []   # reasons this install can't be fully trusted
         self.installs = False           # did we see any install at all?
+        self.locked: set[str] = set()   # exact pins from a lockfile: complete already, no resolving
 
 
 SYNC_COMMANDS = {("uv", "sync"), ("uv", "pip", "sync"), ("pip-sync",), ("poetry", "install"), ("poetry", "sync"),
@@ -311,6 +312,7 @@ def _project_specs(plan: InstallPlan, cwd: str | None, files: list[str]) -> None
     if files:
         return
     name, specs, concerns = lock_specs(folder)
+    plan.locked.update(specs)
     if name is None:
         if (folder / "requirements.txt").is_file():
             specs = parse_requirements((folder / "requirements.txt").read_text())
@@ -470,7 +472,11 @@ def main(fmt: str = "claude") -> int:
         if not plan.installs and not plan.specs:
             _emit(render(None, fmt))
             return 0
-        specs = plan.specs
+        from . import core
+        direct = [s for s in plan.specs if s not in plan.locked]
+        resolved, problems = core.resolve_dependencies(direct) if direct else ([], [])
+        plan.concerns += problems  # e.g. couldn't resolve: then only the named packages are checked
+        specs = list(dict.fromkeys(resolved + [s for s in plan.specs if s in plan.locked]))
         if len(specs) > MAX_PACKAGES:
             plan.concerns.append(f"only the first {MAX_PACKAGES} of {len(specs)} packages were checked")
             specs = specs[:MAX_PACKAGES]

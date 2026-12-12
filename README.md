@@ -56,6 +56,7 @@ uvx --from git+https://github.com/sahil296/sourcematch sourcematch setup
 
 | Threat | Example | Result |
 |---|---|---|
+| **Malicious dependency of a dependency** | `pip install nice-lib` quietly pulls in a hijacked package | 🛑 blocked (every resolved dependency is checked) |
 | **Hidden install payloads** | a release adds `sitecustomize.py` or a fake `pip` command via `*.data/` | 🛑 blocked |
 | **Known malware** | `ctx`, hijacked in 2022 to steal environment variables | 🛑 blocked |
 | **Typo-squats** | `requesrts`, `pndas`, `tnsorflow`, `colorara` | 🛑 blocked |
@@ -86,7 +87,9 @@ flowchart LR
    Bitbucket. Normal build output, like version files and generated `.pth` files, is recognised and ignored.
 2. **Known malware.** It looks the package up in [OSV.dev](https://osv.dev), which includes OpenSSF's
    malicious-packages feed, and still finds malware that PyPI has already deleted.
-3. **Provenance.** PyPI's [signed build records](https://peps.python.org/pep-0740/) prove which repository built the file.
+3. **Provenance.** PyPI's [signed build records](https://peps.python.org/pep-0740/) prove which repository and
+   workflow built the file. sourcematch verifies them itself with Sigstore: certificate chain, transparency-log
+   entry, signature, signing identity and the file's digest. A forged or mismatched record blocks the install.
 4. **Code scan.** Unexpected code is analysed (never run) for secret theft, download-and-run, embedded payloads and
    persistence, and the scanner sees through string tricks like `getattr(__import__('o'+'s'), 'sys'+'tem')`.
 
@@ -134,6 +137,7 @@ Checking 5 package(s) from requirements.txt...
 
 ```
 sourcematch requests flask==3.1.3    # specific packages
+sourcematch flask --deps             # plus everything they pull in
 sourcematch --env                    # everything installed in the active environment
 sourcematch -v                       # file-by-file detail
 sourcematch deep some-package        # run it in a locked-down container and watch what it does
@@ -148,7 +152,8 @@ It exits with code 1 when it finds a problem, so it can block a CI build. `--jso
 
 By default (**balanced**) sourcematch blocks known malware and source mismatches and warns about
 anything it couldn't verify. **Strict** also blocks unverified packages, installs from URLs or other
-package indexes, installs it can't parse, malware-database outages, and its own errors or timeouts.
+package indexes, installs it can't parse, malware-database outages, and its own errors, timeouts or a
+missing `uv`.
 
 ```bash
 export SOURCEMATCH_POLICY=strict          # or put {"mode": "strict"} in ~/.sourcematch/policy.json
@@ -171,19 +176,19 @@ policy file falls back to strict, never to off. Every hook decision is logged to
 - **Compiled packages** (like `cryptography`) can't be compared file-by-file yet, so they show as *unverified*.
   This is the open research problem the project is working on next.
 - **Source must be findable.** A package needs either a signed build record on PyPI or a release tag, on GitHub,
-  GitLab, Codeberg or Bitbucket. The commit in a signed build record is trusted because PyPI verifies the
-  signature at upload; sourcematch doesn't re-verify the Sigstore chain itself.
-- **The sandbox only watches install and import.** It needs Docker or Podman (it refuses to run without one), and
-  takes 10–60 s, so it isn't part of automatic blocking. Code that waits, detects sandboxes, or only runs when a
-  function or CLI command is called can stay hidden.
+  GitLab, Codeberg or Bitbucket. Signatures are verified locally, but which repository counts as the project's
+  publisher still comes from PyPI.
+- **The sandbox watches install, import and each command's `--help`.** It needs Docker or Podman (it refuses to
+  run without one), and takes 10–60 s, so it isn't part of automatic blocking. Code that waits, detects
+  sandboxes, or only runs for specific arguments or function calls can stay hidden.
 - **Automatic blocking** works in Claude Code, Codex, Cursor and Gemini CLI. VS Code, Windsurf and Claude Desktop
   can call sourcematch as a tool.
 - **The hook sees shell commands, not every install.** It follows `bash -c`, `eval`, `env`/`timeout`/`sudo`
   wrappers, `-r` files and lockfiles (`uv sync`, `poetry install`, `pdm install`), and flags other indexes,
   URLs and `python -c` installs. It can't see installs hidden inside a script file the agent writes and then
   runs, a `Makefile`, a Dockerfile or an IDE button. For full coverage, also run `sourcematch` in CI.
-- **Lockfile-free installs aren't resolved.** For `pip install flask`, the packages flask pulls in are not
-  checked yet; with a lockfile (or `sourcematch --env` afterwards) they are.
+- **Dependencies are resolved without building anything** (`uv pip compile --no-build`, against PyPI). A package
+  whose dependencies can only be learned by running its `setup.py` is checked itself, but not its dependencies.
 
 <details>
 <summary><b>🧪 Development</b></summary>

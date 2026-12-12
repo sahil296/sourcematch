@@ -46,7 +46,8 @@ def reason(r: Report) -> str:
                                                        " (compiled package)")
     prov = r.provenance or {}
     if prov.get("attested"):
-        text = f"signed build from {prov['publishers'][0].get('repository')}"
+        text = f"signed build from {prov['publishers'][0].get('repository')}" + (
+            " (signature verified)" if prov.get("verified") else " (signature not independently verified)")
     else:
         n = sum(r.counts().values())
         text = f"{n} file{'s' if n != 1 else ''} match source"
@@ -163,7 +164,7 @@ def cmd_deep(a) -> int:
                 print(c(YELLOW, f"  ? {r['package']}: analysis incomplete - not a clean result"))
                 rc |= 2
             else:
-                print(c(GREEN, f"  ✔ {r['package']}: nothing suspicious happened on install/import"))
+                print(c(GREEN, f"  ✔ {r['package']}: nothing suspicious in install, import or its commands"))
             for e in r["evidence"]:
                 print(f"      {e}")
             if r.get("stubbed_modules"):
@@ -220,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-v", "--verbose", action="store_true", help="show file-level details")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--offline", action="store_true", help="skip malware/provenance lookups")
+    ap.add_argument("--deps", action="store_true",
+                    help="also check every dependency the packages pull in (resolved without running setup.py)")
     ap.add_argument("--wheel", help=argparse.SUPPRESS)
     ap.add_argument("--repo", help=argparse.SUPPRESS)
     ap.add_argument("--tag", help=argparse.SUPPRESS)
@@ -246,6 +249,14 @@ def main(argv: list[str] | None = None) -> int:
                 ap.print_help()
                 print("\nNo .venv, requirements.txt or pyproject.toml here - name packages to check.")
                 return 2
+        if a.deps:
+            from .core import resolve_dependencies
+            asked = len(specs)
+            specs, problems = resolve_dependencies(specs)
+            for p in problems:
+                print(c(COLORS["UNVERIFIED"], f"note: {p}"), file=sys.stderr)
+            if not a.json:
+                print(f"Resolved {asked} package(s) to {len(specs)} including dependencies.")
         if not a.json:
             print(f"Checking {len(specs)} package(s){f' from {source}' if source else ''}...")
         from .rules import home

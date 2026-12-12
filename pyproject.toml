@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sourcematch"
-version = "0.6.0"
+version = "0.7.0"
 description = "Verify that PyPI releases match their GitHub source - supply-chain attack detection, CLI + MCP server"
 readme = "README.md"
 license = "MIT"
@@ -16,7 +16,7 @@ classifiers = [
   "Topic :: Security",
   "Environment :: Console",
 ]
-dependencies = ["mcp>=2,<3"]   # the checker itself is stdlib-only; mcp powers the AI integration
+dependencies = ["mcp>=2,<3", "pypi-attestations>=0.0.26"]   # mcp: AI integration; pypi-attestations: Sigstore verification
 
 [project.optional-dependencies]
 mcp = []                       # kept so old `pip install ".[mcp]"` commands still work

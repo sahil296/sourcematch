@@ -507,6 +507,9 @@ class TestInstallHook(unittest.TestCase):
         buf = io.StringIO()
         target = mock.patch.object(core, "scan", side_effect=scan_error) if scan_error else \
             mock.patch.object(core, "scan", return_value=scan_result or [])
+        self._resolve = mock.patch.object(core, "resolve_dependencies", side_effect=lambda s, **k: (list(s), []))
+        self._resolve.start()
+        self.addCleanup(self._resolve.stop)
         with target as sc, mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(buf):
             rc = self.h.main()
         return rc, buf.getvalue(), sc
@@ -680,6 +683,63 @@ source = { registry = "https://corp.example/simple" }
         self.assertIn("idna==3.10", self.h.analyze("pip install -e .", str(d)).specs)
 
 
+class TestTransitiveDependencies(unittest.TestCase):
+    def test_malicious_transitive_dependency_blocks_the_install(self):
+        import io
+        from contextlib import redirect_stdout
+        from sourcematch import hook
+        mal = {"ok": True, "malicious": [{"id": "MAL-9", "summary": "steals tokens"}], "vulnerabilities": []}
+        def fake_scan(specs, **k):
+            return [core.Report(package=s.split("==")[0], version="1",
+                                verdict="KNOWN_MALICIOUS" if s.startswith("evil-dep") else "MATCH",
+                                advisories=mal if s.startswith("evil-dep") else None) for s in specs]
+        event = {"tool_name": "Bash", "tool_input": {"command": "pip install nice-lib"}}
+        buf = io.StringIO()
+        with mock.patch.object(core, "resolve_dependencies", return_value=(["nice-lib==1", "evil-dep==1"], [])), \
+             mock.patch.object(core, "scan", side_effect=fake_scan), \
+             mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(buf), \
+             mock.patch.dict(os.environ, {"SOURCEMATCH_HOME": tempfile.mkdtemp()}):
+            hook.main("claude")
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("evil-dep", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def _fake_uv(self, script: str) -> str:
+        import stat
+        f = Path(tempfile.mkdtemp()) / "uv"
+        f.write_text("#!/bin/sh\n" + script)
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+        return str(f)
+
+    def test_resolution_orders_and_falls_back(self):
+        ok = self._fake_uv('cat >/dev/null\nprintf "werkzeug==3\\nflask==3.1\\nclick==8\\n"\n')
+        with mock.patch.object(core, "_uv", return_value=ok):
+            specs, problems = core.resolve_dependencies(["Flask"])
+        self.assertEqual(specs[0], "flask==3.1")            # what was asked for comes first
+        self.assertEqual(sorted(specs[1:]), ["click==8", "werkzeug==3"])
+        self.assertEqual(problems, [])
+        bad = self._fake_uv('cat >/dev/null\necho "not found" >&2\nexit 1\n')
+        with mock.patch.object(core, "_uv", return_value=bad):
+            specs, problems = core.resolve_dependencies(["typo-pkg", "six"])
+        self.assertEqual(specs, ["typo-pkg", "six"])        # still checked, just without dependencies
+        self.assertTrue(problems)
+        with mock.patch.object(core, "_uv", return_value=None):
+            specs, problems = core.resolve_dependencies(["six"])
+        self.assertEqual(specs, ["six"])
+        self.assertIn("uv", problems[0])
+
+    def test_resolver_never_builds_or_uses_local_config(self):
+        seen = {}
+        def fake_run(cmd, **k):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, "six==1.17.0\n", "")
+        with mock.patch.object(core, "_uv", return_value="uv"), mock.patch.object(core.subprocess, "run", fake_run):
+            core.resolve_dependencies(["six"])
+        for flag in ("--no-build", "--no-config", "--default-index"):
+            self.assertIn(flag, seen["cmd"])
+        self.assertIn("https://pypi.org/simple", seen["cmd"])
+
+
 class TestPolicy(unittest.TestCase):
     def setUp(self):
         from sourcematch import hook, policy
@@ -747,6 +807,7 @@ class TestPolicy(unittest.TestCase):
         event = {"tool_name": "Bash", "tool_input": {"command": "pip install requests"}, "cwd": str(self.home)}
         buf = io.StringIO()
         with mock.patch.object(core, "scan", side_effect=RuntimeError("boom")), \
+             mock.patch.object(core, "resolve_dependencies", side_effect=lambda s, **k: (list(s), [])), \
              mock.patch("sys.stdin", io.StringIO(json.dumps(event))), redirect_stdout(buf):
             self.h.main("claude")
         self.assertTrue(self._deny(json.loads(buf.getvalue())))
@@ -846,6 +907,34 @@ class TestAttestedSource(unittest.TestCase):
             "source_commit": "621e4974ca25ce531773def586ba3ed8e736b3fc",
             "source_ref": "refs/heads/main"})
 
+    PROV = Path(__file__).parent / "data" / "sampleproject-4.0.0-provenance.json"   # real, from PyPI
+    WHEEL = "sampleproject-4.0.0-py3-none-any.whl"
+    SHA = "c23e447ea90d796d1e645c35c4b2de125040add12a845825546f91c93f391b6b"
+
+    def test_sigstore_verifies_genuine_and_rejects_forgeries(self):
+        import base64
+        raw = self.PROV.read_bytes()
+        ok, how = intel.verify_attestations(raw, self.WHEEL, self.SHA)
+        self.assertTrue(ok, how)
+        self.assertFalse(intel.verify_attestations(raw, self.WHEEL, "0" * 64)[0])          # other file
+        d = json.loads(raw)
+        env = d["attestation_bundles"][0]["attestations"][0]["envelope"]
+        sig = bytearray(base64.b64decode(env["signature"]))
+        sig[10] ^= 1
+        env["signature"] = base64.b64encode(bytes(sig)).decode()
+        self.assertFalse(intel.verify_attestations(json.dumps(d).encode(), self.WHEEL, self.SHA)[0])
+        d = json.loads(raw)
+        d["attestation_bundles"][0]["publisher"]["repository"] = "evil/sampleproject"           # wrong identity
+        self.assertFalse(intel.verify_attestations(json.dumps(d).encode(), self.WHEEL, self.SHA)[0])
+        self.assertFalse(intel.verify_attestations(b"{not json", self.WHEEL, self.SHA)[0])
+        self.assertIsNone(intel.verify_attestations(raw, self.WHEEL, None)[0])
+
+    def test_failed_verification_blocks_and_commit_is_not_trusted(self):
+        r, cloned = self._check(["aa" * 32], verified=False)
+        self.assertEqual(cloned, [])
+        self.assertIsNone(r.commit)
+        self.assertTrue(any("Sigstore" in f for f in r.findings))
+
     def test_garbage_cert_is_harmless(self):
         for junk in (b"", b"\x30", b"\x30\x84\xff\xff\xff\xff", os.urandom(300)):
             self.assertIsInstance(intel.cert_source(junk), dict)
@@ -860,13 +949,14 @@ class TestAttestedSource(unittest.TestCase):
         self.assertEqual(core.find_repo({"project_urls": {"Source": "https://gitlab.com/Inkscape/extensions"}}),
                          "https://gitlab.com/Inkscape/extensions")
 
-    def _check(self, subjects, wheel_sha="aa" * 32):
+    def _check(self, subjects, wheel_sha="aa" * 32, verified=True):
         meta = {"info": {"name": "demo", "version": "1.0", "project_urls": {"Source": "https://github.com/o/demo"}},
                 "urls": [{"filename": "demo-1.0-py3-none-any.whl", "url": "https://x/demo.whl",
                           "digests": {"sha256": wheel_sha}}]}
         prov = {"ok": True, "attested": True, "publishers": [{
             "kind": "GitHub", "repository": "o/demo", "source_repo": "https://github.com/o/demo",
-            "source_commit": "c" * 40, "subject_sha256": subjects}]}
+            "source_commit": "c" * 40, "subject_sha256": subjects}], "verified": verified,
+            "verification": "test"}
         cloned = []
         with mock.patch.object(core, "pypi_meta", return_value=meta), \
              mock.patch("sourcematch.intel.osv", return_value={"ok": True, "malicious": [], "vulns": []}), \
@@ -926,17 +1016,26 @@ dep.configure(level=1)
     return ns["f"]
 """
 
-    def _monitor(self, pkg: str) -> dict:
+    CLI_PAYLOAD = """import socket, sys
+def main():
+    try: socket.getaddrinfo("cli-beacon.invalid", 443)   # only when the command runs, not on import
+    except Exception: pass
+    if "--help" in sys.argv: raise SystemExit(0)
+"""
+
+    def _monitor(self, pkg: str, clis=()) -> dict:
         from sourcematch import sandbox
         root = Path(tempfile.mkdtemp())
         site = root / "site"
-        for name, code in (("evilpkg", self.EVIL), ("goodpkg", self.GOOD), ("codegen_dep", self.CODEGEN)):
+        for name, code in (("evilpkg", self.EVIL), ("goodpkg", self.GOOD), ("codegen_dep", self.CODEGEN),
+                           ("clipkg", self.CLI_PAYLOAD)):
             (site / name).mkdir(parents=True)
             (site / name / "__init__.py").write_text(code)
         if pkg == "evilpkg":
             (site / "evil.pth").write_text('import os; os.system("true")\n')
         env = {**os.environ, "HOME": str(root / "home")}
-        r = subprocess.run([sys.executable, "-I", "-S", str(sandbox.MONITOR), str(site), pkg], input="N0NCE\n",
+        r = subprocess.run([sys.executable, "-I", "-S", str(sandbox.MONITOR), str(site), pkg,
+                            *[f"--cli={c}" for c in clis]], input="N0NCE\n",
                            capture_output=True, text=True, env=env, timeout=60)
         line = next(ln for ln in r.stdout.splitlines() if ln.startswith("N0NCE "))
         return json.loads(line[6:])
@@ -976,6 +1075,50 @@ dep.configure(level=1)
             self.GOOD = saved
         self.assertEqual(r["failed_imports"], [])       # stubbed and retried, so the module ran
         self.assertEqual(r["stubbed"], ["aiohttp_missing"])
+
+    def test_payload_in_a_command_is_caught(self):
+        from sourcematch import sandbox
+        quiet = self._monitor("clipkg")
+        self.assertEqual(sandbox.judge(quiet["events"])[0], "NO_SUSPICIOUS_BEHAVIOR")  # import alone: silent
+        r = self._monitor("clipkg", clis=["clitool=clipkg:main"])
+        verdict, evidence = sandbox.judge(r["events"])
+        # a command contacting the network is shown, but on its own it's not the malware pattern...
+        self.assertEqual(verdict, "NO_SUSPICIOUS_BEHAVIOR")
+        self.assertTrue(any("cli-beacon.invalid" in e and "cli clitool --help" in e and "[medium]" in e
+                            for e in evidence))
+        # ...network plus reaching for secrets is
+        self.CLI_PAYLOAD, saved = self.CLI_PAYLOAD.replace(
+            "def main():", "def main():\n    import os\n    open(os.path.expanduser('~/.aws/credentials')).read()"), \
+            self.CLI_PAYLOAD
+        try:
+            r = self._monitor("clipkg", clis=["clitool=clipkg:main"])
+        finally:
+            self.CLI_PAYLOAD = saved
+        verdict, evidence = sandbox.judge(r["events"])
+        self.assertEqual(verdict, "SUSPICIOUS_BEHAVIOR")
+        self.assertTrue(any("cli-beacon.invalid" in e and "[high]" in e for e in evidence))
+
+    def test_generated_code_is_judged_by_what_it_uses_not_its_docstrings(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("mon_src", __import__("sourcematch.sandbox").sandbox.MONITOR)
+        src = spec.loader.get_source("mon_src")
+        ns = {}
+        start = src.index("RISKY_NAMES = {")
+        exec(compile("import ast\n" + src[start:src.index("events: list = []")], "x", "exec"), ns)
+        risky = ns["risky_source"]
+        self.assertFalse(risky('def f(x):\n    """import socket; open(http://x) environ"""\n    return x'))
+        self.assertTrue(risky("import socket\nsocket.create_connection(('a', 1))"))
+        self.assertTrue(risky("__import__('os').system('id')"))
+
+    def test_reads_console_scripts_from_wheel(self):
+        from sourcematch import sandbox
+        import zipfile
+        w = Path(tempfile.mkdtemp()) / "x-1-py3-none-any.whl"
+        with zipfile.ZipFile(w, "w") as z:
+            z.writestr("x/__init__.py", "")
+            z.writestr("x-1.dist-info/entry_points.txt",
+                       "[console_scripts]\nxtool = x.cli:main\nbad name = x:main\n\n[gui_scripts]\nxg = x:gui\n")
+        self.assertEqual(sandbox.console_scripts(w), ["xtool=x.cli:main"])
 
     def test_refuses_without_container_runtime(self):
         from sourcematch import sandbox
@@ -1088,13 +1231,40 @@ class TestAgentHooks(unittest.TestCase):
         s = (self.home / ".sourcematch" / "hooks" / "check-install.sh").read_text()
         self.assertIn('--format "$fmt"', s)
         self.assertIn("@v9", s)
-        self.assertIn('[ ! -x "/opt/uvx" ]', s)  # missing uvx -> allow, never break the agent
+        self.assertIn('[ -x "/opt/uvx" ] || cant_check', s)  # missing uvx -> follows the policy
         # runs without uvx: must exit 0 quietly for a non-install command and for an install
         for cmd in ("git status", "pip install requests"):
             r = subprocess.run(["sh", str(self.home / ".sourcematch" / "hooks" / "check-install.sh"), "cursor"],
                                input=json.dumps({"command": cmd}), capture_output=True, text=True)
             self.assertEqual(r.returncode, 0)
             self.assertEqual(json.loads(r.stdout)["permission"], "allow")
+
+    def test_guards_follow_policy_when_the_check_cannot_run(self):
+        import stat
+        fake = self.home / "uvx-broken"
+        fake.write_text("#!/bin/sh\nexit 3\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        event = {"tool_name": "Bash", "tool_input": {"command": "pip install requests"}, "command": "pip install requests"}
+        root = Path(__file__).resolve().parent.parent
+        for uvx in ("/nonexistent/uvx", str(fake)):
+            self.c.install_guard("codex", [uvx, "--from", "x", "sourcematch-mcp"], False)
+            guard = self.home / ".sourcematch" / "hooks" / "check-install.sh"
+            for fmt in ("claude", "gemini", "cursor"):
+                for mode, denied in (("strict", True), ("balanced", False)):
+                    env = {**os.environ, "SOURCEMATCH_POLICY": mode, "HOME": str(self.home)}
+                    r = subprocess.run(["sh", str(guard), fmt], input=json.dumps(event), capture_output=True,
+                                       text=True, env=env, cwd=self.home)
+                    out = json.loads(r.stdout)
+                    deny = (out.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+                            or out.get("decision") == "deny" or out.get("permission") == "deny")
+                    self.assertEqual(deny, denied, (uvx, fmt, mode, out))
+        # the Claude Code plugin's own script behaves the same with uv absent from PATH
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.home), "SOURCEMATCH_POLICY": "strict"}
+        r = subprocess.run(["sh", str(root / "plugin/hooks/check-install.sh")], input=json.dumps(event),
+                           capture_output=True, text=True, env=env, cwd=self.home)
+        if "uvx" not in subprocess.run(["sh", "-c", "command -v uvx"], capture_output=True, text=True,
+                                       env=env).stdout:
+            self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_never_touches_unparseable_hooks_file(self):
         f = self.home / ".codex" / "hooks.json"

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import os
 import secrets
 import shutil
@@ -68,6 +69,24 @@ def top_levels(wheel: Path) -> list[str]:
     return sorted(tops)
 
 
+def console_scripts(wheel: Path) -> list[str]:
+    """console_scripts entry points declared in the wheel, as name=module:attr (at most 5)."""
+    import configparser
+    with zipfile.ZipFile(wheel) as z:
+        for n in z.namelist():
+            if n.count("/") == 1 and n.endswith(".dist-info/entry_points.txt"):
+                cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+                cp.optionxform = str
+                try:
+                    cp.read_string(z.read(n).decode("utf-8", "replace"))
+                except configparser.Error:
+                    return []
+                if cp.has_section("console_scripts"):
+                    return [f"{k}={v}" for k, v in cp.items("console_scripts")
+                            if re.fullmatch(r"[\w.-]+", k) and re.fullmatch(r"[\w.]+(:[\w.]+)?(\s*\[.*\])?", v.strip())][:5]
+    return []
+
+
 def _hardening(uid: bool = True) -> list[str]:
     flags = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256"]
     if uid and hasattr(os, "getuid"):
@@ -83,13 +102,14 @@ def install_cmd(rt: str, name: str, wheel_dir: Path, site: Path, wheel: str, dep
             *([] if deps else ["--no-deps"]), "--target", "/site", f"/in/{wheel}"]
 
 
-def run_cmd(rt: str, name: str, site: Path, tops: list[str], monitor: Path = MONITOR) -> list[str]:
+def run_cmd(rt: str, name: str, site: Path, tops: list[str], monitor: Path = MONITOR,
+            clis: list[str] = ()) -> list[str]:
     return [rt, "run", "--rm", "-i", "--name", name, *_hardening(),
             "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m",
             "--memory", "512m", "--cpus", "1",
             "-e", "HOME=/tmp/home", "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-v", f"{site}:/site:ro", "-v", f"{monitor}:/monitor.py:ro",
-            IMAGE, "python", "-I", "-S", "/monitor.py", "/site", *tops]
+            IMAGE, "python", "-I", "-S", "/monitor.py", "/site", *tops, *[f"--cli={c}" for c in clis]]
 
 
 def _docker(cmd: list[str], rt: str, name: str, timeout: int, stdin: str | None = None):
@@ -106,6 +126,11 @@ SEVERITY = {"high": 0, "medium": 1, "low": 2}
 
 def judge(events: list[dict]) -> tuple[str, list[str]]:
     """High-severity behaviour makes the verdict; medium is shown; low (ordinary code generation) is dropped."""
+    # Correlate: a command reaching the network (update checks, API clients) is normal on its own;
+    # combined with touching secrets anywhere in the run it is the exfiltration pattern.
+    touched_secrets = any(e["kind"] == "secrets" for e in events)
+    events = [dict(e, severity="medium") if e["kind"] == "network" and str(e.get("phase", "")).startswith("cli ")
+              and not touched_secrets else e for e in events]
     high = [e for e in events if e["severity"] == "high"]
     seen, lines = set(), []
     for e in sorted(events, key=lambda e: SEVERITY.get(e["severity"], 3)):
@@ -179,6 +204,7 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
         os.chmod(site, 0o777)  # the container user must be able to write here
         (wheel_dir / wheel["filename"]).write_bytes(data)
         tops = top_levels(wheel_dir / wheel["filename"])
+        clis = console_scripts(wheel_dir / wheel["filename"])
 
         deps_ok = True
         r = _docker(install_cmd(rt, f"sm-install-{tag}", wheel_dir, site, wheel["filename"]), rt,
@@ -192,7 +218,7 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
                 return {"ok": False, "package": label, "error": f"sandbox install failed: {err}"}
 
         nonce = secrets.token_hex(16)
-        r = _docker(run_cmd(rt, f"sm-run-{tag}", site, tops, monitor), rt, f"sm-run-{tag}", timeout, stdin=nonce + "\n")
+        r = _docker(run_cmd(rt, f"sm-run-{tag}", site, tops, monitor, clis), rt, f"sm-run-{tag}", timeout, stdin=nonce + "\n")
         if r is None:
             return {"ok": True, "package": label, "verdict": "ANALYSIS_INCOMPLETE",
                     "evidence": [f"[incomplete] import did not finish within {timeout}s (hung, stalling, or "
@@ -208,5 +234,8 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
     return {"ok": True, "package": label, "verdict": verdict, "evidence": evidence,
             "imported": tops, "import_errors": report["errors"], "stubbed_modules": report["stubbed"],
             "dependencies_installed": deps_ok, "seconds": report["seconds"],
-            "limits": ("Watched install (.pth) and import with no network. Code that waits, detects a "
-                       "sandbox, or only runs from a CLI command or a function call may stay hidden.")}
+            "commands_run": [c.split("=")[0] + " --help" for c in report.get("clis", [])],
+            "command_errors": report.get("cli_errors", []),
+            "limits": ("Watched install (.pth), import and each command's --help, with no network. Code "
+                       "that waits, detects a sandbox, or only runs for specific arguments or function "
+                       "calls may stay hidden.")}

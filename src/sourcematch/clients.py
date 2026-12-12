@@ -105,21 +105,52 @@ GUARD_MARK = "sourcematch-guard"
 PREFILTER = r"(^|[^[:alnum:]_])(pip[0-9.]*|uv|uvx|poetry|pipx|pdm|pipenv|pip-sync)([^[:alnum:]_]|$)"
 
 
+GUARD_FAILSAFE = r"""strict() {
+  [ "${SOURCEMATCH_POLICY:-}" = strict ] && return 0
+  [ -n "${SOURCEMATCH_POLICY:-}" ] && [ "${SOURCEMATCH_POLICY}" != balanced ] && return 0  # unknown value: be safe
+  for f in "${SOURCEMATCH_HOME:-$HOME/.sourcematch}/policy.json" ./.sourcematch.json; do
+    [ -f "$f" ] && grep -Eq '"mode"[[:space:]]*:[[:space:]]*"strict"' "$f" && return 0
+  done
+  return 1
+}
+# When the check itself can't run: strict blocks, balanced warns.
+cant_check() {
+  why="sourcematch couldn't check this install: $1"
+  if strict; then
+    case "$fmt" in
+      gemini) printf '{"decision": "deny", "reason": "%s (strict policy)"}\n' "$why" ;;
+      cursor) printf '{"permission": "deny", "user_message": "%s (strict policy)", "agent_message": "%s (strict policy)"}\n' "$why" "$why" ;;
+      *) printf '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "%s (strict policy)"}, "systemMessage": "%s (strict policy)"}\n' "$why" "$why" ;;
+    esac
+  else
+    case "$fmt" in
+      gemini) printf '{"decision": "allow", "systemMessage": "%s"}\n' "$why" ;;
+      cursor) printf '{"permission": "allow", "user_message": "%s"}\n' "$why" ;;
+      *) printf '{"systemMessage": "%s"}\n' "$why" ;;
+    esac
+  fi
+  exit 0
+}"""
+
+
 def guard_script(cmd: list[str]) -> str:
     """Shell guard that every assistant's hook calls. Exits in milliseconds for ordinary
-    commands; only Python installs start sourcematch. Absolute paths: GUI apps lack your PATH."""
+    commands; only Python installs start sourcematch. Absolute paths: GUI apps lack your PATH.
+    If uv is missing or sourcematch crashes, it follows the policy: strict blocks, balanced warns."""
     run = " ".join(f'"{c}"' for c in cmd[:-1]) + " sourcematch hook"  # uvx --from git+...@vX
     return f"""#!/bin/sh
 # {GUARD_MARK}: written by `sourcematch setup` - checks Python installs before AI agents run them.
 fmt="${{1:-claude}}"
 input=$(cat)
 quiet() {{ [ "$fmt" = cursor ] && echo '{{"permission": "allow"}}'; exit 0; }}
+{GUARD_FAILSAFE}
 printf '%s' "$input" | grep -qE '{PREFILTER}' || quiet
-if [ ! -x "{cmd[0]}" ]; then
-  [ "$fmt" = cursor ] && echo '{{"permission": "allow", "user_message": "sourcematch: uv is missing, install was not checked"}}'
-  exit 0
-fi
-printf '%s' "$input" | {run} --format "$fmt"
+[ -x "{cmd[0]}" ] || cant_check "uv is not installed (https://docs.astral.sh/uv/)"
+out=$(printf '%s' "$input" | {run} --format "$fmt")
+rc=$?
+[ -n "$out" ] && {{ printf '%s\n' "$out"; exit 0; }}
+[ "$rc" -ne 0 ] && cant_check "it failed to start (exit $rc)"
+quiet
 """
 
 

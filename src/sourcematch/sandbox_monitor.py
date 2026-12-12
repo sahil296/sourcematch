@@ -8,6 +8,7 @@ programs, reading secrets, writing persistence, executing code built at runtime,
 code. Bait secrets are planted in $HOME and the environment so a stealer has something to reach for.
 The report is printed as one line "<nonce> <json>" on the original stdout.
 """
+import ast
 import importlib
 import io
 import json
@@ -17,7 +18,9 @@ import threading
 import time
 
 SITE = os.path.realpath(sys.argv[1])
-TOPS = sys.argv[2:]
+_args = sys.argv[2:]
+CLIS = [a.split("=", 1)[1] for a in _args if a.startswith("--cli=")][:5]   # name=module:attr
+TOPS = [a for a in _args if not a.startswith("--cli=")]
 NONCE = sys.stdin.readline().strip()
 sys.stdin.close()
 HOME = os.environ.get("HOME", "/tmp/home")
@@ -48,14 +51,28 @@ SHELLS = ("sh", "bash", "zsh", "dash", "curl", "wget", "nc", "ncat", "python", "
 # Runtime code generation is normal (SQLAlchemy, Black, attrs...). It is only alarming when the
 # generated code itself reaches for the network, processes, secrets or more hidden code.
 RISKY_NAMES = {"socket", "subprocess", "system", "popen", "Popen", "urlopen", "urllib", "requests", "http",
-               "b64decode", "a85decode", "decompress", "zlib", "marshal", "loads", "exec", "eval", "compile",
-               "__import__", "import_module", "getenv", "environ", "open", "ctypes", "connect", "getaddrinfo"}
+               "httpx", "b64decode", "a85decode", "b85decode", "decompress", "zlib", "marshal", "exec", "eval",
+               "__import__", "import_module", "getenv", "environ", "ctypes", "connect", "getaddrinfo",
+               "gethostbyname", "spawn", "execv", "execve"}
 
 
 def risky_source(src: str) -> bool:
-    return any(w in src for w in ("import ", "__import__", "socket", "subprocess", "os.system", "popen",
-                                  "urlopen", "urllib", "requests.", "http", "b64decode", "zlib", "marshal",
-                                  "exec(", "eval(", "environ", "getenv", "open(", "ctypes")) or len(src) > 2000
+    """Does generated code itself USE risky names? Parsed, so words in docstrings don't count."""
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return False  # it won't compile, so it won't run
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used.add(node.attr)
+        elif isinstance(node, ast.Import):
+            used.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            used.add(node.module.split(".")[0])
+    return bool(used & RISKY_NAMES)
 
 
 events: list = []
@@ -242,12 +259,49 @@ for top in TOPS:
         except BaseException as e:  # noqa: BLE001 - malware may raise anything, even SystemExit
             errors.append(f"{top}: {type(e).__name__}: {e}"[:200])
             break
+# Exercise console-script entry points (`--help`): payloads often live in main(), not at import.
+import signal
+
+
+class _CliTimeout(Exception):
+    pass
+
+
+def _alarm(signum, frame):
+    raise _CliTimeout()
+
+
+cli_errors: list = []
+for spec in CLIS:
+    name, _, target = spec.partition("=")
+    mod, _, attr = target.partition(":")
+    phase[0] = f"cli {name} --help"
+    saved_argv = sys.argv
+    sys.argv = [name, "--help"]
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.alarm(10)
+    try:
+        obj = importlib.import_module(mod.strip())
+        for part in attr.split("[")[0].strip().split("."):
+            if part:
+                obj = getattr(obj, part)
+        obj()
+    except SystemExit:
+        pass  # --help normally exits
+    except _CliTimeout:
+        cli_errors.append(f"{name}: still running after 10s")
+    except BaseException as e:  # noqa: BLE001
+        cli_errors.append(f"{name}: {type(e).__name__}: {e}"[:200])
+    finally:
+        signal.alarm(0)
+        sys.argv = saved_argv
+
 phase[0] = "background threads"
 time.sleep(3)  # let threads the package started do their thing
 phase[0] = "done"
 
 failed = sorted({err.split(":", 1)[0] for err in errors if not err.startswith(".pth")})
-report = {"events": events, "errors": errors, "failed_imports": failed, "stubbed": sorted(set(stubbed))[:50], "seconds": round(time.time() - t0, 1),
+report = {"events": events, "errors": errors, "failed_imports": failed, "cli_errors": cli_errors, "clis": CLIS, "stubbed": sorted(set(stubbed))[:50], "seconds": round(time.time() - t0, 1),
           "imported": TOPS}
 OUT.write(f"{NONCE} {json.dumps(report)}\n")
 OUT.flush()

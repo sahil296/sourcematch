@@ -4,7 +4,7 @@ description: Vet Python dependencies for supply-chain attacks with the sourcemat
 
 Installs that you run through the shell are checked automatically by a hook, which blocks malware. Use the tools for everything else: when a user asks whether a package is safe, when you're choosing between packages, or when reviewing a project:
 
-- One package: call `check_package` with its name (and version if pinned).
+- One package: call `check_package` with its name (and version if pinned). Before adding it to a project, pass `include_dependencies: true` so everything it pulls in is checked too.
 - A whole project: call `check_project` with the project folder.
 - A pasted requirements file: call `check_requirements`.
 

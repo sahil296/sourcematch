@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
@@ -367,7 +368,7 @@ def wheel_entries(zf: zipfile.ZipFile, report: Report) -> list[tuple[zipfile.Zip
         raise UnsafeWheel(f"wheel expands to {total} bytes (limit {MAX_TOTAL})")
 
     names = [i.filename for i in infos]
-    dupes = sorted({n for n in names if names.count(n) > 1})
+    dupes = sorted(n for n, k in Counter(names).items() if k > 1)  # linear: hostile archives can be huge
     if dupes:
         report.findings.append(f"duplicate archive entries {dupes[:3]}: an installer may use a different "
                                "copy than the one checked")
@@ -562,11 +563,14 @@ def check(spec: str, use_intel: bool = True) -> Report:
         past = osv(info["name"], None, cache)
         report.history = [m for m in past.get("malicious", []) if version not in m.get("versions", [])]
         t0 = time.perf_counter()
-        report.provenance = provenance(info["name"], version, wheel["filename"], cache)
-        report.timed("provenance", t0)
         sha = wheel.get("digests", {}).get("sha256")
+        report.provenance = provenance(info["name"], version, wheel["filename"], cache, sha256=sha)
+        report.timed("provenance", t0)
+        if report.provenance.get("verified") is False:
+            report.findings.append("signed build record failed independent Sigstore verification: "
+                                   + report.provenance.get("verification", ""))
         attested: dict[str, str | None] = {}           # repo id -> commit
-        for p in report.provenance.get("publishers", []):
+        for p in (report.provenance.get("publishers", []) if report.provenance.get("verified") is not False else []):
             subjects = p.get("subject_sha256") or []
             if sha and subjects and sha not in subjects:
                 report.findings.append("signed attestation was issued for a different file than this wheel")
@@ -669,6 +673,63 @@ def check_local(wheel_file: Path, repo: str, tag: str) -> Report:
             safe_compare(wheel_file.read_bytes(), src, report)
     report.verdict = verdict(report)
     return report
+
+
+# ---------------------------------------------------------------- dependency resolution
+
+def _uv() -> str | None:
+    """uv, if available: on PATH, or next to the uvx/python running us."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    for d in {Path(sys.executable).parent, *(Path(p).parent for p in [shutil.which("uvx") or ""] if p)}:
+        if (d / "uv").exists():
+            return str(d / "uv")
+    return None
+
+
+def _compile(uv: str, specs: list[str], timeout: int) -> list[str]:
+    """Exact pins for specs and everything they pull in. --no-build: never run a package's
+    setup.py to learn its dependencies. --no-config/--default-index: resolve against PyPI, the
+    index we verify against, whatever the local pip/uv configuration says."""
+    p = subprocess.run([uv, "pip", "compile", "-", "--no-build", "--no-config", "--default-index",
+                        "https://pypi.org/simple", "--quiet", "--no-header", "--no-annotate", "--color", "never"],
+                       input="\n".join(specs), capture_output=True, text=True, timeout=timeout,
+                       env={**os.environ, "UV_NO_PROGRESS": "1"})
+    if p.returncode != 0:
+        msg = " ".join(ln.strip(" ╰─▶│") for ln in p.stderr.splitlines() if ln.strip())[:200]
+        raise RuntimeError(msg or f"uv exited {p.returncode}")
+    return [ln.split(";")[0].strip() for ln in p.stdout.splitlines()
+            if ln.strip() and not ln.lstrip().startswith(("#", "-"))]
+
+
+def resolve_dependencies(specs: list[str], timeout: int = 60) -> tuple[list[str], list[str]]:
+    """(specs plus every transitive dependency, pinned; problems). The packages asked for come
+    first. Anything that can't be resolved stays in the list as given, so it is still checked."""
+    if not specs:
+        return [], []
+    uv = _uv()
+    if not uv:
+        return list(specs), ["dependencies not resolved: uv isn't installed"]
+    problems: list[str] = []
+    try:
+        pins = _compile(uv, specs, timeout)
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        pins = []
+        for spec in specs[:10]:  # one bad name (e.g. a deleted typo-squat) mustn't hide the rest
+            try:
+                pins += _compile(uv, [spec], timeout // 2)
+            except (RuntimeError, subprocess.TimeoutExpired, OSError) as e2:
+                problems.append(f"dependencies of {spec} not resolved: {str(e2)[:120]}")
+        if not pins and not problems:
+            problems.append(f"dependencies not resolved: {str(e)[:120]}")
+    asked = {re.split(r"[=<>!~\[ ;]", s, 1)[0].lower().replace("_", "-") for s in specs}
+    name = lambda pin: pin.split("==")[0].lower().replace("_", "-")
+    direct = [p for p in pins if name(p) in asked]
+    rest = [p for p in pins if name(p) not in asked]
+    missing = [s for s in specs if re.split(r"[=<>!~\[ ;]", s, 1)[0].lower().replace("_", "-")
+               not in {name(p) for p in pins}]
+    return list(dict.fromkeys(direct + missing + rest)), problems
 
 
 # ---------------------------------------------------------------- shared API (CLI + MCP)

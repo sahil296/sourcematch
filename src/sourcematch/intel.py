@@ -150,9 +150,56 @@ def osv(name: str, version: str | None, cache: Cache | None = None, refresh: boo
     return result
 
 
-def provenance(name: str, version: str, filename: str, cache: Cache | None = None) -> dict:
+_tuf_offline = False  # set after the first failed online trust-root refresh in this process
+
+
+def verify_attestations(raw: bytes, filename: str, sha256: str | None) -> tuple[bool | None, str]:
+    """Independently verify PyPI's PEP 740 attestations with Sigstore (via pypi-attestations, the
+    library PyPI itself uses): certificate chain to the Sigstore root, transparency-log inclusion,
+    DSSE signature, the signing identity matching the Trusted Publisher, and the signed subject
+    matching this exact file's sha256.
+    Returns (True, how) when every attestation verifies, (False, why) when one fails - a forgery or
+    mismatch - and (None, why) when verification couldn't run (library missing, no digest)."""
+    global _tuf_offline
+    if not sha256:
+        return None, "no sha256 to verify against"
+    try:
+        import logging
+        logging.getLogger("sigstore").setLevel(logging.ERROR)  # keep its notices off the user's terminal
+        from pypi_attestations import Distribution, Provenance
+    except Exception as e:  # noqa: BLE001 - optional at runtime; never break the scan
+        return None, f"Sigstore verification unavailable ({type(e).__name__})"
+    try:
+        prov = Provenance.model_validate_json(raw)
+    except Exception as e:  # noqa: BLE001
+        return False, f"malformed attestation: {type(e).__name__}"
+    dist = Distribution(name=filename, digest=sha256)
+    n = 0
+    for bundle in prov.attestation_bundles:
+        for att in bundle.attestations:
+            for attempt in (False, True):
+                offline = _tuf_offline or attempt
+                try:
+                    att.verify(bundle.publisher, dist, offline=offline)
+                    n += 1
+                    break
+                except Exception as e:  # noqa: BLE001
+                    name = type(e).__name__
+                    if "TUF" in name or "Network" in name or "Connection" in name or "URLError" in name:
+                        if offline:
+                            return None, f"Sigstore trust root unavailable ({name})"
+                        _tuf_offline = True  # use the trust root that ships with sigstore
+                        continue
+                    return False, f"{name}: {str(e)[:160]}"
+    if not n:
+        return False, "attestation bundle contains no attestations"
+    return True, f"{n} attestation(s) verified with Sigstore" + (" (bundled trust root)" if _tuf_offline else "")
+
+
+def provenance(name: str, version: str, filename: str, cache: Cache | None = None,
+               sha256: str | None = None) -> dict:
     cache = cache or Cache()
-    key = f"prov:{filename}"
+    key = f"prov:{filename}:{sha256 or ''}"
     if (hit := cache.get(key, PROVENANCE_TTL)) is not None:
         return {**hit, "cached": True}
     url = PROVENANCE_URL.format(name=urllib.parse.quote(name), version=urllib.parse.quote(version),
@@ -160,7 +207,8 @@ def provenance(name: str, version: str, filename: str, cache: Cache | None = Non
     req = urllib.request.Request(url, headers={**UA, "Accept": "application/vnd.pypi.integrity.v1+json"})
     try:
         with net.urlopen(req, timeout=20) as r:
-            data = json.loads(r.read())
+            raw = r.read(5_000_000)
+            data = json.loads(raw)
     except urllib.error.HTTPError as e:
         if e.code == 404:
             result = {"ok": True, "attested": False, "publishers": []}
@@ -178,7 +226,12 @@ def provenance(name: str, version: str, filename: str, cache: Cache | None = Non
             break
         pubs.append(pub)
     result = {"ok": True, "attested": bool(pubs), "publishers": pubs}
-    cache.put(key, result)
+    if pubs:
+        result["verified"], result["verification"] = verify_attestations(raw, filename, sha256)
+    if result.get("verified") is not None:  # don't cache "couldn't verify": try again next time
+        cache.put(key, result)
+    elif not pubs:
+        cache.put(key, result)
     return result
 
 

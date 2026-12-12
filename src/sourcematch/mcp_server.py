@@ -52,13 +52,25 @@ def compact(r) -> dict:
 
 
 @mcp.tool(annotations=READ)
-def check_package(name: str, version: str | None = None) -> dict:
-    """Verify a PyPI package: does the published release match its GitHub source,
-    is it known malware (OSV/OpenSSF), was it built by signed CI (PEP 740)?
-    version: exact version, or omit for latest."""
+def check_package(name: str, version: str | None = None, include_dependencies: bool = False) -> dict:
+    """Verify a PyPI package: does the published release match its source, is it known malware
+    (OSV/OpenSSF), was it built by signed CI (PEP 740, signature verified with Sigstore)?
+    version: exact version, or omit for latest.
+    include_dependencies: also check every package it pulls in (resolved with uv, without running
+    any setup.py). Use true before adding a package to a project."""
+    from .core import resolve_dependencies
     from .rules import home
     spec = f"{name}=={version}" if version else name
-    return compact(scan([spec], db_path=str(home() / "history.db"))[0])
+    if not include_dependencies:
+        return compact(scan([spec], db_path=str(home() / "history.db"))[0])
+    specs, problems = resolve_dependencies([spec])
+    reports = [compact(r) for r in scan(specs[:60], db_path=str(home() / "history.db"))]
+    main, deps = reports[0], reports[1:]
+    out = {"package": main, "dependencies": summarize(deps)}
+    if problems or len(specs) > 60:
+        out["not_checked"] = problems + ([f"{len(specs) - 60} dependencies beyond the first 60"]
+                                         if len(specs) > 60 else [])
+    return out
 
 
 @mcp.tool(annotations=READ)
