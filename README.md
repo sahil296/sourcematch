@@ -7,7 +7,6 @@
 [![CI](https://github.com/sahil296/sourcematch/actions/workflows/ci.yml/badge.svg)](https://github.com/sahil296/sourcematch/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
-![Real malware caught](https://img.shields.io/badge/real%20malware%20caught-150%2F150-brightgreen)
 
 **Claude Code · Codex · Cursor · VS Code · Gemini CLI · Windsurf · Claude Desktop**
 
@@ -57,6 +56,7 @@ uvx --from git+https://github.com/sahil296/sourcematch sourcematch setup
 
 | Threat | Example | Result |
 |---|---|---|
+| **Hidden install payloads** | a release adds `sitecustomize.py` or a fake `pip` command via `*.data/` | 🛑 blocked |
 | **Known malware** | `ctx`, hijacked in 2022 to steal environment variables | 🛑 blocked |
 | **Typo-squats** | `requesrts`, `pndas`, `tnsorflow`, `colorara` | 🛑 blocked |
 | **Tampered releases** | PyPI release contains code that isn't in the GitHub source | 🛑 blocked |
@@ -99,16 +99,20 @@ every 6 hours and detection rules once a day, automatically.
 
 ## 📊 Results
 
-| Test | Result |
-|---|---|
-| Real malware from [OpenSSF](https://github.com/ossf/malicious-packages), 100 random samples | **100 / 100** caught |
-| Typo-squats of popular packages, 50 samples | **50 / 50** caught |
-| False alarms on real code (~9,500 files from 120 popular packages) | **0** |
-| Randomized attack lab + hand-written attack suite | **all caught** |
-| Sandbox: false alarms on 35 popular packages (boto3, django, sqlalchemy, openai, ...) | **0** |
+What each number does and doesn't show. Bounds are exact 95% confidence limits: a perfect score on
+a small sample is not "100%".
 
-Each malware sample is tested at the exact version its report marks as malicious.
-Reproduce it yourself: `python tests/known_malware.py -n 100 --seed 1`.
+| Test | Result | What it measures |
+|---|---|---|
+| Known malware from [OpenSSF](https://github.com/ossf/malicious-packages), 100 random samples | 100 / 100 (≥ 97.0%) | **Lookup coverage, not detection.** Most samples are already deleted from PyPI, and OSV includes the OpenSSF feed, so this shows the known-malware lookup works end to end. |
+| Typo-squats of popular packages, 50 samples | 50 / 50 (≥ 94.2%) | Same: lookup coverage. |
+| False alarms on real code: 4,806 files from packages never used for tuning | 0 (≤ 0.06%) | Static scanner precision on unseen code. |
+| Sandbox false alarms: 35 popular packages (boto3, django, sqlalchemy, openai, ...) | 0 (≤ 8.2%) | Small sample. |
+| Randomized attack lab (new seed every CI run) and 19 hand-written attacks | all caught | **Detection** of *new* tampering, but on attacks written by the author; misses found earlier were fixed, so the hand-written set is no longer a clean holdout. |
+
+Independent malware nobody has catalogued yet is the real test, and the numbers above don't
+cover it. Found something that gets past? [Open an issue](https://github.com/sahil296/sourcematch/issues).
+Reproduce: `python tests/known_malware.py -n 100 --seed 1`, `python tests/real_world_fp.py --set unseen`.
 
 ## 💻 Use it directly
 
@@ -137,7 +141,30 @@ sourcematch deep ./vendor/x.whl      # same, for a wheel file you already have
 sourcematch doctor                   # network troubleshooting
 ```
 
-It exits with code 1 when it finds a problem, so it can block a CI build.
+It exits with code 1 when it finds a problem, so it can block a CI build. `--json` output has a
+[versioned schema](docs/report-schema.md), including the SHA-256 of the exact artifact checked.
+
+### Policy: balanced or strict
+
+By default (**balanced**) sourcematch blocks known malware and source mismatches and warns about
+anything it couldn't verify. **Strict** also blocks unverified packages, installs from URLs or other
+package indexes, installs it can't parse, malware-database outages, and its own errors or timeouts.
+
+```bash
+export SOURCEMATCH_POLICY=strict          # or put {"mode": "strict"} in ~/.sourcematch/policy.json
+```
+
+Allow a specific package you've reviewed, optionally until a date (never works for known malware):
+
+```json
+{"mode": "strict",
+ "allow": [{"package": "internal-tool", "version": "2.1.0", "until": "2027-06-30", "reason": "our fork"}]}
+```
+
+A project can require strict mode with `.sourcematch.json` (`{"mode": "strict"}`), but exceptions
+only count in `~/.sourcematch/policy.json`, because an AI agent can edit project files. A broken
+policy file falls back to strict, never to off. Every hook decision is logged to
+`~/.sourcematch/audit.jsonl`.
 
 ## ⚠️ Limits
 
@@ -151,6 +178,12 @@ It exits with code 1 when it finds a problem, so it can block a CI build.
   function or CLI command is called can stay hidden.
 - **Automatic blocking** works in Claude Code, Codex, Cursor and Gemini CLI. VS Code, Windsurf and Claude Desktop
   can call sourcematch as a tool.
+- **The hook sees shell commands, not every install.** It follows `bash -c`, `eval`, `env`/`timeout`/`sudo`
+  wrappers, `-r` files and lockfiles (`uv sync`, `poetry install`, `pdm install`), and flags other indexes,
+  URLs and `python -c` installs. It can't see installs hidden inside a script file the agent writes and then
+  runs, a `Makefile`, a Dockerfile or an IDE button. For full coverage, also run `sourcematch` in CI.
+- **Lockfile-free installs aren't resolved.** For `pip install flask`, the packages flask pulls in are not
+  checked yet; with a lockfile (or `sourcematch --env` afterwards) they are.
 
 <details>
 <summary><b>🧪 Development</b></summary>

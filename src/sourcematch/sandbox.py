@@ -120,6 +120,18 @@ def judge(events: list[dict]) -> tuple[str, list[str]]:
     return ("SUSPICIOUS_BEHAVIOR" if high else "NO_SUSPICIOUS_BEHAVIOR"), lines[:40]
 
 
+def finalize(report: dict, tops: list[str]) -> tuple[str, list[str]]:
+    """Verdict for a monitor report. A failed import is never a clean result: the code after the
+    failing line never ran, so silence proves nothing."""
+    verdict, evidence = judge(report["events"])
+    failed = report.get("failed_imports", [])
+    if verdict == "NO_SUSPICIOUS_BEHAVIOR" and (failed or not tops):
+        verdict = "ANALYSIS_INCOMPLETE"
+        evidence = [f"[incomplete] couldn't import {', '.join(failed) or 'anything (no modules found)'}; "
+                    "code after the failure never ran"] + evidence
+    return verdict, evidence
+
+
 def deep(spec: str, timeout: int = 120) -> dict:
     rt = runtime()
     if not rt:
@@ -182,9 +194,9 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
         nonce = secrets.token_hex(16)
         r = _docker(run_cmd(rt, f"sm-run-{tag}", site, tops, monitor), rt, f"sm-run-{tag}", timeout, stdin=nonce + "\n")
         if r is None:
-            return {"ok": True, "package": label, "verdict": "SUSPICIOUS_BEHAVIOR",
-                    "evidence": [f"[high] import did not finish within {timeout}s (hung or stalling)"],
-                    "imported": tops}
+            return {"ok": True, "package": label, "verdict": "ANALYSIS_INCOMPLETE",
+                    "evidence": [f"[incomplete] import did not finish within {timeout}s (hung, stalling, or "
+                                 "waiting for something) - not a clean result"], "imported": tops}
         line = next((ln for ln in r.stdout.splitlines() if ln.startswith(nonce + " ")), None)
         if not line:
             return {"ok": True, "package": label, "verdict": "SUSPICIOUS_BEHAVIOR",
@@ -192,7 +204,7 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
                                  "interfered with the process"], "stderr": r.stderr[-400:], "imported": tops}
         report = json.loads(line[len(nonce) + 1:])
 
-    verdict, evidence = judge(report["events"])
+    verdict, evidence = finalize(report, tops)
     return {"ok": True, "package": label, "verdict": verdict, "evidence": evidence,
             "imported": tops, "import_errors": report["errors"], "stubbed_modules": report["stubbed"],
             "dependencies_installed": deps_ok, "seconds": report["seconds"],

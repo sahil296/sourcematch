@@ -157,8 +157,13 @@ def cmd_deep(a) -> int:
             rc |= 2
         else:
             bad = r["verdict"] == "SUSPICIOUS_BEHAVIOR"
-            print(c(RED, f"  ✘ {r['package']}: suspicious behaviour") if bad
-                  else c(GREEN, f"  ✔ {r['package']}: nothing suspicious happened on install/import"))
+            if bad:
+                print(c(RED, f"  ✘ {r['package']}: suspicious behaviour"))
+            elif r["verdict"] == "ANALYSIS_INCOMPLETE":
+                print(c(YELLOW, f"  ? {r['package']}: analysis incomplete - not a clean result"))
+                rc |= 2
+            else:
+                print(c(GREEN, f"  ✔ {r['package']}: nothing suspicious happened on install/import"))
             for e in r["evidence"]:
                 print(f"      {e}")
             if r.get("stubbed_modules"):
@@ -265,7 +270,19 @@ def main(argv: list[str] | None = None) -> int:
         if failed:
             print(c(COLORS["UNVERIFIED"], "warning: the malware database (OSV.dev) couldn't be reached, so known-malware "
                     "checks were skipped. Run `sourcematch doctor`."))
-    return 1 if any(r.verdict in ("MISMATCH", "KNOWN_MALICIOUS") for r in reports) else 0
+    from .policy import exception_for, load
+    pol = load(".")
+    for n in pol.notes:
+        print(c(COLORS["UNVERIFIED"], f"policy: {n}"), file=sys.stderr)
+    blocked = [r for r in reports if r.verdict == "KNOWN_MALICIOUS"
+               or (r.verdict == "MISMATCH" and not exception_for(pol, r))]
+    if pol.strict:  # strict: anything not verified fails the run (useful in CI)
+        blocked += [r for r in reports if r.verdict == "UNVERIFIED" and not exception_for(pol, r)]
+        blocked += [r for r in reports if r.advisories and not r.advisories.get("ok", True)]
+        if blocked and not a.json:
+            print(c(COLORS["MISMATCH"], f"strict policy: failing because {len(set(map(id, blocked)))} "
+                    "package(s) are blocked or unverified"))
+    return 1 if blocked else 0
 
 
 if __name__ == "__main__":

@@ -178,6 +178,14 @@ class _Stub:
     def __iter__(self):
         return iter(())
 
+    def __getitem__(self, key):      # Generic[...] style annotations: web.Request[str]
+        return self
+
+    def __or__(self, other):         # X | None annotations
+        return self
+
+    __ror__ = __or__
+
     def __mro_entries__(self, bases):
         return (object,)
 
@@ -215,11 +223,16 @@ for top in TOPS:
         try:
             importlib.import_module(top)
             break
-        except ModuleNotFoundError as e:
+        except ImportError as e:
             # A required dependency couldn't be installed: stand in for it and run the import again,
             # so the package's own top-level code still executes. (Optional imports wrapped in
-            # try/except never get here, so they keep failing normally.)
-            root = (e.name or "").split(".")[0]
+            # try/except never get here, so they keep failing normally.) Packages often re-raise
+            # ModuleNotFoundError as a friendlier ImportError, so look at the cause too.
+            missing = e if isinstance(e, ModuleNotFoundError) else (e.__cause__ or e.__context__)
+            if not isinstance(missing, ModuleNotFoundError):
+                errors.append(f"{top}: {type(e).__name__}: {e}"[:200])
+                break
+            root = (missing.name or "").split(".")[0]
             if not root or root in STUB_ALLOW or root in STDLIB or root in TOPS:
                 errors.append(f"{top}: {type(e).__name__}: {e}"[:200])
                 break
@@ -233,7 +246,8 @@ phase[0] = "background threads"
 time.sleep(3)  # let threads the package started do their thing
 phase[0] = "done"
 
-report = {"events": events, "errors": errors, "stubbed": sorted(set(stubbed))[:50], "seconds": round(time.time() - t0, 1),
+failed = sorted({err.split(":", 1)[0] for err in errors if not err.startswith(".pth")})
+report = {"events": events, "errors": errors, "failed_imports": failed, "stubbed": sorted(set(stubbed))[:50], "seconds": round(time.time() - t0, 1),
           "imported": TOPS}
 OUT.write(f"{NONCE} {json.dumps(report)}\n")
 OUT.flush()

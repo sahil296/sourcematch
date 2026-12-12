@@ -66,6 +66,7 @@ class Report:
     repo: str | None = None
     tag: str | None = None
     commit: str | None = None        # exact source commit from a signed PyPI attestation
+    sha256: str | None = None        # digest of the exact artifact that was analysed
     verdict: str = "UNKNOWN"
     error: str | None = None
     files: list[FileResult] = field(default_factory=list)
@@ -87,10 +88,22 @@ class Report:
 
 # ---------------------------------------------------------------- PyPI
 
-def http_get(url: str, timeout: int = 30) -> bytes:
+MAX_DOWNLOAD = 300 * 1024 * 1024  # the biggest pure-Python wheels are tens of MB
+
+
+def http_get(url: str, timeout: int = 30, max_bytes: int = MAX_DOWNLOAD) -> bytes:
+    """GET with a hard size cap, so a hostile server can't exhaust memory."""
     req = urllib.request.Request(url, headers=UA)
     with net.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        declared = r.headers.get("Content-Length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            raise ValueError(f"download too large ({int(declared)} bytes > {max_bytes})")
+        buf = bytearray()
+        while chunk := r.read(1 << 20):
+            buf += chunk
+            if len(buf) > max_bytes:
+                raise ValueError(f"download too large (> {max_bytes} bytes)")
+        return bytes(buf)
 
 
 def pypi_meta(name: str, version: str | None) -> dict:
@@ -198,10 +211,14 @@ def digest(data: bytes) -> str:
 def index_source(root: Path) -> dict[str, list[Path]]:
     """Map 'a/b/c.py' suffixes -> files, so wheel paths can be located under src/ etc."""
     idx: dict[str, list[Path]] = {}
+    real_root = root.resolve()
     for p in root.rglob("*"):
-        if p.is_file() and ".git" not in p.parts:
-            rel = p.relative_to(root).as_posix()
-            idx.setdefault(rel, []).append(p)
+        if ".git" in p.parts or not p.is_file():
+            continue
+        if not p.resolve().is_relative_to(real_root):
+            continue  # a repo symlink must not make us read files elsewhere on this machine
+        rel = p.relative_to(root).as_posix()
+        idx.setdefault(rel, []).append(p)
     return idx
 
 
@@ -317,38 +334,140 @@ def score_file(fr: FileResult, data: bytes, src_data: bytes | None) -> None:
         fr.note = (fr.note + "; " if fr.note else "") + f"suspicious code score {fr.score:.0f}"
 
 
+# Archive limits: a wheel is untrusted input. Declared sizes bound what zipfile will read.
+MAX_ENTRIES = 50_000
+MAX_FILE = 100 * 1024 * 1024
+MAX_TOTAL = 1024 * 1024 * 1024
+MAX_RATIO = 200
+DATA_SCHEMES = ("purelib", "platlib", "scripts", "headers", "data")
+STARTUP_FILES = ("sitecustomize.py", "usercustomize.py")
+
+
+class UnsafeWheel(ValueError):
+    """The archive is malformed or hostile enough that we refuse to analyse it."""
+
+
+def wheel_entries(zf: zipfile.ZipFile, report: Report) -> list[tuple[zipfile.ZipInfo, str, str]]:
+    """Every file pip would install, as (info, scheme, path-as-installed-in-its-scheme).
+
+    Wheels have one top-level NAME-VER.dist-info/ (metadata, not installed as code) and an optional
+    NAME-VER.data/<scheme>/ whose contents pip installs into site-packages (purelib/platlib), the
+    environment's bin/ (scripts) or the prefix (data). Everything outside those is site-packages."""
+    infos = zf.infolist()
+    if len(infos) > MAX_ENTRIES:
+        raise UnsafeWheel(f"wheel has {len(infos)} entries (limit {MAX_ENTRIES})")
+    total = 0
+    for i in infos:
+        if i.file_size > MAX_FILE:
+            raise UnsafeWheel(f"{i.filename} is {i.file_size} bytes uncompressed (limit {MAX_FILE})")
+        if i.file_size > 10_000_000 and i.compress_size and i.file_size / i.compress_size > MAX_RATIO:
+            raise UnsafeWheel(f"{i.filename} looks like a decompression bomb")
+        total += i.file_size
+    if total > MAX_TOTAL:
+        raise UnsafeWheel(f"wheel expands to {total} bytes (limit {MAX_TOTAL})")
+
+    names = [i.filename for i in infos]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        report.findings.append(f"duplicate archive entries {dupes[:3]}: an installer may use a different "
+                               "copy than the one checked")
+    tops = {n.split("/", 1)[0] for n in names if "/" in n}
+    dist_infos = sorted(t for t in tops if t.endswith(".dist-info"))
+    if len(dist_infos) > 1:
+        report.findings.append(f"more than one .dist-info directory: {dist_infos[:3]}")
+    meta_dir = dist_infos[0] if dist_infos else None
+
+    out = []
+    for i in infos:
+        n = i.filename
+        if i.is_dir():
+            continue
+        if n.startswith("/") or "\\" in n or re.match(r"^[A-Za-z]:", n) or ".." in n.split("/"):
+            report.findings.append(f"unsafe path in archive: {n!r}")
+            continue
+        top, _, rest = n.partition("/")
+        if meta_dir and top == meta_dir:
+            continue
+        if top.endswith(".data") and rest:
+            scheme, _, inner = rest.partition("/")
+            if scheme not in DATA_SCHEMES or not inner:
+                report.findings.append(f"unknown install location in archive: {n!r}")
+                continue
+            out.append((i, scheme, inner))
+        else:
+            out.append((i, "purelib", n))
+    return out
+
+
+def classify_extra(scheme: str, path: str) -> tuple[str, str, str] | None:
+    """Risk for a file outside site-packages that isn't in the source, or None for normal rules."""
+    if scheme == "scripts":
+        return "NOT_IN_SOURCE", "high", "installs a command into the environment's bin/ (could shadow pip/python)"
+    if scheme == "data":
+        if re.match(r"(bin|Scripts)/", path) or "site-packages/" in path or path.endswith((".py", ".pth")):
+            return "NOT_IN_SOURCE", "high", "installs code or a command outside the package"
+        return "NOT_IN_SOURCE", "low", "data file"
+    if scheme == "headers":
+        return "NOT_IN_SOURCE", "low", "C header"
+    return None
+
+
+def _same_script(a: bytes, b: bytes) -> bool:
+    """Installers rewrite a script's #! line; compare the rest."""
+    strip = lambda x: normalize(x.split(b"\n", 1)[1] if x.startswith(b"#!") and b"\n" in x else x)
+    return strip(a) == strip(b)
+
+
 def compare(wheel_bytes: bytes, src_root: Path, report: Report) -> None:
     idx = index_source(src_root)
-    with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as zf:
-        prefix = package_root([i.filename for i in zf.infolist() if not i.is_dir()
-                               and ".dist-info/" not in i.filename], idx)
-        for info in zf.infolist():
-            path = info.filename
-            if info.is_dir() or ".dist-info/" in path or ".data/" in path.split("/", 1)[0] + "/":
-                continue
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(wheel_bytes))
+    except zipfile.BadZipFile as e:
+        raise UnsafeWheel(f"not a valid zip archive: {e}") from e
+    with zf:
+        entries = wheel_entries(zf, report)
+        prefix = package_root([p for _, sch, p in entries if sch in ("purelib", "platlib")], idx)
+        for info, scheme, path in entries:
+            shown = info.filename
             data = zf.read(info)
-            src = locate(path, idx, src_root, prefix)
+            if scheme in ("purelib", "platlib") and path in STARTUP_FILES:
+                fr = FileResult(shown, "NOT_IN_SOURCE", "high", None,
+                                f"{path} runs on every Python start in this environment")
+                score_file(fr, data, None)
+                report.files.append(fr)
+                continue
+            if scheme in ("purelib", "platlib"):
+                src = locate(path, idx, src_root, prefix)
+            else:
+                name = Path(path).name
+                cands = [ps[0] for rel, ps in idx.items() if rel == path or rel.endswith("/" + path)] or \
+                        [ps[0] for rel, ps in idx.items() if rel.rsplit("/", 1)[-1] == name]
+                src = cands[0] if len(cands) == 1 else None
+            if src is not None and scheme == "scripts" and _same_script(data, src.read_bytes()):
+                report.files.append(FileResult(shown, "MATCH", "none", src.relative_to(src_root).as_posix()))
+                continue
             if src is None:
-                status, risk, note = classify_missing(path)
+                extra = classify_extra(scheme, path)
+                status, risk, note = extra or classify_missing(path)
                 if status == "NOT_IN_SOURCE":
                     origin = content_in_source(path, data, idx)
                     if origin:
                         status, risk = "GENERATED", "low"
                         note = f"content found in source ({origin})"
-                fr = FileResult(path, status, risk, None, note)
+                fr = FileResult(shown, status, risk, None, note)
                 score_file(fr, data, None)
                 report.files.append(fr)
                 continue
             rel = src.relative_to(src_root).as_posix()
             if digest(data) == digest(src.read_bytes()):
-                report.files.append(FileResult(path, "MATCH", "none", rel))
+                report.files.append(FileResult(shown, "MATCH", "none", rel))
             else:
-                status, risk, note = "MODIFIED", "high" if path.endswith(".py") else "low", ""
+                status, risk, note = "MODIFIED", "high" if path.endswith(".py") or scheme == "scripts" else "low", ""
                 if any(p.search(path) for p in GENERATED_PATTERNS):
                     status, risk, note = "GENERATED", "low", "version file rewritten at build"
                 elif only_version_changed(src.read_bytes(), data):
                     status, risk, note = "GENERATED", "low", "only the version string was set at build"
-                fr = FileResult(path, status, risk, rel, note)
+                fr = FileResult(shown, status, risk, rel, note)
                 score_file(fr, data, src.read_bytes())
                 report.files.append(fr)
         # .pth files can also hide in the wheel root via .data/purelib
@@ -356,6 +475,19 @@ def compare(wheel_bytes: bytes, src_root: Path, report: Report) -> None:
             if info.filename.endswith(".pth") and not any(f.path == info.filename for f in report.files):
                 report.files.append(FileResult(info.filename, "NOT_IN_SOURCE", "high", None,
                                                ".pth file runs code at interpreter startup"))
+
+
+ARCHIVE_ERRORS = (UnsafeWheel, zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, EOFError,
+                  OSError, ValueError)
+
+
+def safe_compare(wheel_bytes: bytes, src_root: Path, report: Report) -> None:
+    """compare(), but a malformed or hostile archive becomes UNVERIFIED - never a match."""
+    try:
+        compare(wheel_bytes, src_root, report)
+    except ARCHIVE_ERRORS as e:
+        report.files.clear()
+        report.error = f"refused to analyse the wheel: {e}"
 
 
 def apply_history(report: Report, hist) -> None:
@@ -494,7 +626,12 @@ def _finish(report: Report, info: dict, version: str, wheel: dict, src: Path, sr
     wheel_bytes = http_get(wheel["url"], timeout=120)
     report.timed("wheel_download", t0)
     expected = wheel.get("digests", {}).get("sha256")
-    if expected and hashlib.sha256(wheel_bytes).hexdigest() != expected:
+    report.sha256 = hashlib.sha256(wheel_bytes).hexdigest()
+    if not expected:
+        report.error = "PyPI gave no sha256 for this file, so its integrity can't be checked"
+        report.verdict = verdict(report)
+        return report
+    if report.sha256 != expected:
         report.error = "downloaded wheel does not match PyPI sha256"
         report.verdict = verdict(report)
         return report
@@ -510,7 +647,7 @@ def _finish(report: Report, info: dict, version: str, wheel: dict, src: Path, sr
         finally:
             report.timed("git_clone", t0)
     t0 = time.perf_counter()
-    compare(wheel_bytes, src, report)
+    safe_compare(wheel_bytes, src, report)
     report.timed("compare", t0)
 
     report.verdict = verdict(report)
@@ -520,7 +657,8 @@ def _finish(report: Report, info: dict, version: str, wheel: dict, src: Path, sr
 def check_local(wheel_file: Path, repo: str, tag: str) -> Report:
     """Check a local wheel against a repo/tag (testing, or vetting a vendored wheel)."""
     report = Report(package=wheel_file.name.split("-")[0], version=tag,
-                    wheel=wheel_file.name, repo=repo, tag=tag)
+                    wheel=wheel_file.name, repo=repo, tag=tag,
+                    sha256=hashlib.sha256(wheel_file.read_bytes()).hexdigest())
     with tempfile.TemporaryDirectory(prefix="sourcematch-") as tmp:
         src = Path(tmp) / "src"
         try:
@@ -528,7 +666,7 @@ def check_local(wheel_file: Path, repo: str, tag: str) -> Report:
         except RuntimeError as e:
             report.error = str(e)
         else:
-            compare(wheel_file.read_bytes(), src, report)
+            safe_compare(wheel_file.read_bytes(), src, report)
     report.verdict = verdict(report)
     return report
 
@@ -605,9 +743,18 @@ def parse_requirements(text: str) -> list[str]:
     return out
 
 
+REPORT_SCHEMA = 1  # bump when a field is removed or changes meaning (adding fields doesn't)
+
+
 def report_dict(r: Report) -> dict:
-    d = asdict(r)
+    """JSON form of a report. Versioned: see docs/report-schema.md."""
+    from .rules import status as rules_status
+    d = {"schema_version": REPORT_SCHEMA, **asdict(r)}
     d["counts"] = r.counts()
+    try:
+        d["rules_version"] = rules_status().get("active_version")
+    except Exception:
+        d["rules_version"] = None
     return d
 
 

@@ -33,7 +33,7 @@ def compact(r) -> dict:
     d = report_dict(r)
     adv = d.get("advisories") or {}
     out = {
-        "package": d["package"], "version": d["version"], "verdict": d["verdict"],
+        "package": d["package"], "version": d["version"], "verdict": d["verdict"], "sha256": d.get("sha256"),
         "repo": d["repo"], "tag": d["tag"], "commit": d.get("commit"), "error": d["error"], "findings": d["findings"],
         "known_malicious": adv.get("malicious", []),
         "vulnerabilities": [v["id"] for v in adv.get("vulnerabilities", [])],

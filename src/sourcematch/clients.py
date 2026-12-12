@@ -102,7 +102,7 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
 # ---------------------------------------------------------------- install-guard hooks
 
 GUARD_MARK = "sourcematch-guard"
-PREFILTER = r"(^|[^[:alnum:]_])(pip[0-9.]*|uv|uvx|poetry|pipx)([^[:alnum:]_]|$)"
+PREFILTER = r"(^|[^[:alnum:]_])(pip[0-9.]*|uv|uvx|poetry|pipx|pdm|pipenv|pip-sync)([^[:alnum:]_]|$)"
 
 
 def guard_script(cmd: list[str]) -> str:
