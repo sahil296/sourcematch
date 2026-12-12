@@ -27,8 +27,11 @@ from pathlib import Path
 
 from . import core
 
-IMAGE = os.environ.get("SOURCEMATCH_SANDBOX_IMAGE", "python:3.12-slim")
+# Pinned by digest: a tag can be repointed, a digest can't. Override with SOURCEMATCH_SANDBOX_IMAGE.
+PINNED_IMAGE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+IMAGE = os.environ.get("SOURCEMATCH_SANDBOX_IMAGE", PINNED_IMAGE)
 MONITOR = Path(__file__).with_name("sandbox_monitor.py")
+MAX_META = 1_000_000  # metadata files read from the untrusted wheel
 NO_RUNTIME = ("The deep check runs the package's code, so it only runs inside a container - and no "
               "container runtime is running. Start Docker Desktop (or install Docker, Podman or "
               "Colima, all free), then try again. Nothing was run on your machine.")
@@ -52,9 +55,11 @@ def top_levels(wheel: Path) -> list[str]:
     """Importable top-level names in a wheel."""
     with zipfile.ZipFile(wheel) as z:
         names = z.namelist()
-        for n in names:
-            if n.endswith(".dist-info/top_level.txt"):
-                tops = [t.strip() for t in z.read(n).decode().splitlines() if t.strip()]
+        for info in z.infolist():
+            n = info.filename
+            if n.endswith(".dist-info/top_level.txt") and info.file_size <= MAX_META:
+                tops = [t.strip() for t in z.read(info).decode("utf-8", "replace").splitlines()
+                        if re.fullmatch(r"[\w.]+", t.strip())]
                 if tops:
                     return sorted(set(t.replace("/", ".") for t in tops))
     tops = set()
@@ -73,12 +78,13 @@ def console_scripts(wheel: Path) -> list[str]:
     """console_scripts entry points declared in the wheel, as name=module:attr (at most 5)."""
     import configparser
     with zipfile.ZipFile(wheel) as z:
-        for n in z.namelist():
-            if n.count("/") == 1 and n.endswith(".dist-info/entry_points.txt"):
+        for info in z.infolist():
+            n = info.filename
+            if n.count("/") == 1 and n.endswith(".dist-info/entry_points.txt") and info.file_size <= MAX_META:
                 cp = configparser.ConfigParser(delimiters=("=",), interpolation=None)
                 cp.optionxform = str
                 try:
-                    cp.read_string(z.read(n).decode("utf-8", "replace"))
+                    cp.read_string(z.read(info).decode("utf-8", "replace"))
                 except configparser.Error:
                     return []
                 if cp.has_section("console_scripts"):
@@ -87,41 +93,84 @@ def console_scripts(wheel: Path) -> list[str]:
     return []
 
 
-def _hardening(uid: bool = True) -> list[str]:
-    flags = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256"]
-    if uid and hasattr(os, "getuid"):
-        flags += ["--user", f"{os.getuid()}:{os.getgid()}"]
-    return flags
+NOBODY = "65534:65534"
+
+
+def _hardening(user: str) -> list[str]:
+    return ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256", "--user", user]
+
+
+def _install_user() -> str:
+    """pip writes the installed files into a host folder, so it runs as you (files stay yours and
+    get cleaned up) - but never as root. It runs no package code: wheels are only unpacked."""
+    if hasattr(os, "getuid") and os.getuid() != 0:
+        return f"{os.getuid()}:{os.getgid()}"
+    return NOBODY
 
 
 def install_cmd(rt: str, name: str, wheel_dir: Path, site: Path, wheel: str, deps: bool = True) -> list[str]:
-    return [rt, "run", "--rm", "--name", name, *_hardening(), "--memory", "1g",
-            "-e", "HOME=/tmp", "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1", "--tmpfs", "/tmp",
+    return [rt, "run", "--rm", "--name", name, *_hardening(_install_user()), "--memory", "1g", "--read-only",
+            "-e", "HOME=/tmp", "-e", "PIP_DISABLE_PIP_VERSION_CHECK=1", "--tmpfs", "/tmp:rw,size=512m,mode=1777",
             "-v", f"{wheel_dir}:/in:ro", "-v", f"{site}:/site",
             IMAGE, "python", "-m", "pip", "install", "--quiet", "--no-compile", "--only-binary", ":all:",
             *([] if deps else ["--no-deps"]), "--target", "/site", f"/in/{wheel}"]
 
 
 def run_cmd(rt: str, name: str, site: Path, tops: list[str], monitor: Path = MONITOR,
-            clis: list[str] = ()) -> list[str]:
-    return [rt, "run", "--rm", "-i", "--name", name, *_hardening(),
-            "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m",
+            clis: list[str] = (), timeout: int = 120) -> list[str]:
+    # Package code always runs as nobody, whoever started sourcematch.
+    return [rt, "run", "--rm", "-i", "--name", name, *_hardening(NOBODY),
+            "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m,mode=1777",
             "--memory", "512m", "--cpus", "1",
             "-e", "HOME=/tmp/home", "-e", "PYTHONDONTWRITEBYTECODE=1",
             "-v", f"{site}:/site:ro", "-v", f"{monitor}:/monitor.py:ro",
-            IMAGE, "python", "-I", "-S", "/monitor.py", "/site", *tops, *[f"--cli={c}" for c in clis]]
+            # PID 1 is a kill timer: the kernel ignores the package's signals to PID 1, so the container
+            # dies on schedule even if sourcematch itself crashed and isn't there to kill it.
+            IMAGE, "timeout", "-s", "KILL", str(timeout + 15),
+            "python", "-I", "-S", "/monitor.py", "/site", *tops, *[f"--cli={c}" for c in clis]]
+
+
+class _TimedOut:
+    def __init__(self, stdout) -> None:
+        self.stdout = stdout.decode("utf-8", "replace") if isinstance(stdout, bytes) else (stdout or "")
+        self.stderr, self.returncode = "", None
 
 
 def _docker(cmd: list[str], rt: str, name: str, timeout: int, stdin: str | None = None):
+    """Run a container. On timeout: kill it and return a _TimedOut holding whatever it printed,
+    so evidence written before the stall isn't thrown away."""
     try:
         return subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout,
                               stdin=None if stdin is not None else subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         subprocess.run([rt, "kill", name], capture_output=True, timeout=30)  # the client dying doesn't stop it
-        return None
+        return _TimedOut(e.stdout)
 
 
-SEVERITY = {"high": 0, "medium": 1, "low": 2}
+SEVERITY = {"high": 0, "incomplete": 1, "medium": 2, "low": 3}
+
+
+def parse_monitor(stdout: str, token: str) -> dict:
+    """Read the monitor's output. Only lines carrying this run's token count; the package can't
+    produce those (the token never reaches its threads), and events can't be taken back once written."""
+    rep = {"events": [], "complete": False, "failed_imports": [], "stubbed": [], "errors": [], "clis": [],
+           "cli_errors": [], "seconds": None}
+    unesc = lambda x: x.replace("\\n", "\n").replace("\\\\", "\\")
+    split = lambda x: [unesc(v) for v in x.split("\x1e") if v]
+    for line in stdout.splitlines():
+        parts = line.split("\x1f")
+        if parts[0] != token or len(parts) < 2:
+            continue
+        kind = parts[1]
+        if kind == "E" and len(parts) >= 7:
+            rep["events"].append({"kind": unesc(parts[2]), "severity": parts[3], "detail": unesc(parts[4]),
+                                  "phase": unesc(parts[5]), "origin": unesc(parts[6])})
+        elif kind == "R" and len(parts) >= 8:
+            rep.update(failed_imports=split(parts[2]), stubbed=split(parts[3]), errors=split(parts[4]),
+                       clis=split(parts[5]), cli_errors=split(parts[6]), seconds=parts[7])
+        elif kind == "END":
+            rep["complete"] = True
+    return rep
 
 
 def judge(events: list[dict]) -> tuple[str, list[str]]:
@@ -149,6 +198,15 @@ def finalize(report: dict, tops: list[str]) -> tuple[str, list[str]]:
     """Verdict for a monitor report. A failed import is never a clean result: the code after the
     failing line never ran, so silence proves nothing."""
     verdict, evidence = judge(report["events"])
+    if not report.get("complete", True):
+        # The package exited, crashed, stalled or interfered before the monitor finished: whatever
+        # it did afterwards wasn't watched.
+        reason = report.get("why_incomplete") or "the monitor never finished (the package exited, crashed, " \
+                                                  "or interfered with it)"
+        return (verdict if verdict == "SUSPICIOUS_BEHAVIOR" else "ANALYSIS_INCOMPLETE"), \
+            [f"[incomplete] {reason}"] + evidence
+    if verdict == "NO_SUSPICIOUS_BEHAVIOR" and any(e["severity"] == "incomplete" for e in report["events"]):
+        return "ANALYSIS_INCOMPLETE", evidence
     failed = report.get("failed_imports", [])
     if verdict == "NO_SUSPICIOUS_BEHAVIOR" and (failed or not tops):
         verdict = "ANALYSIS_INCOMPLETE"
@@ -217,22 +275,18 @@ def _run(rt: str, data: bytes, filename: str, label: str, timeout: int) -> dict:
                 err = (r.stderr if r else "timed out")[-400:]
                 return {"ok": False, "package": label, "error": f"sandbox install failed: {err}"}
 
-        nonce = secrets.token_hex(16)
-        r = _docker(run_cmd(rt, f"sm-run-{tag}", site, tops, monitor, clis), rt, f"sm-run-{tag}", timeout, stdin=nonce + "\n")
-        if r is None:
-            return {"ok": True, "package": label, "verdict": "ANALYSIS_INCOMPLETE",
-                    "evidence": [f"[incomplete] import did not finish within {timeout}s (hung, stalling, or "
-                                 "waiting for something) - not a clean result"], "imported": tops}
-        line = next((ln for ln in r.stdout.splitlines() if ln.startswith(nonce + " ")), None)
-        if not line:
-            return {"ok": True, "package": label, "verdict": "SUSPICIOUS_BEHAVIOR",
-                    "evidence": ["[high] the monitor's report never arrived - the package killed or "
-                                 "interfered with the process"], "stderr": r.stderr[-400:], "imported": tops}
-        report = json.loads(line[len(nonce) + 1:])
+        token = secrets.token_hex(16)
+        r = _docker(run_cmd(rt, f"sm-run-{tag}", site, tops, monitor, clis, timeout), rt, f"sm-run-{tag}",
+                    timeout + 30, stdin=token + "\n")
+        report = parse_monitor(r.stdout, token)
+        if isinstance(r, _TimedOut):
+            report["complete"] = False
+            report["why_incomplete"] = f"didn't finish within {timeout}s (hung, stalling, or waiting for something)"
 
     verdict, evidence = finalize(report, tops)
     return {"ok": True, "package": label, "verdict": verdict, "evidence": evidence,
             "imported": tops, "import_errors": report["errors"], "stubbed_modules": report["stubbed"],
+            "monitor_completed": report["complete"],
             "dependencies_installed": deps_ok, "seconds": report["seconds"],
             "commands_run": [c.split("=")[0] + " --help" for c in report.get("clis", [])],
             "command_errors": report.get("cli_errors", []),

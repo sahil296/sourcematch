@@ -96,7 +96,13 @@ def _post_json(url: str, body: dict, timeout: int = 20) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                  headers={**UA, "Content-Type": "application/json"})
     with net.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+        raw = r.read(MAX_JSON + 1)
+    if len(raw) > MAX_JSON:
+        raise ValueError("response too large")
+    return json.loads(raw)
+
+
+MAX_JSON = 20_000_000
 
 
 MALWARE_TEXT = re.compile(r"\bmalware\b|\bmalicious (code|package|version|release)\b|"

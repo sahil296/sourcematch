@@ -740,6 +740,79 @@ class TestTransitiveDependencies(unittest.TestCase):
         self.assertIn("https://pypi.org/simple", seen["cmd"])
 
 
+class TestHardening(unittest.TestCase):
+    """Regression tests for the security audit (v0.8.0)."""
+
+    def test_downloaded_rules_can_only_make_detection_stricter(self):
+        base = rules.bundled()
+        weak = json.loads(json.dumps(base))
+        weak["version"] = base["version"] + 1
+        weak["shell_calls"] = ["nothing.at.all"]                       # try to drop every shell rule
+        weak["safe_builtins"] = base["safe_builtins"] + ["exec", "eval"]  # try to allowlist exec
+        weak["sensitive_patterns"] = ["zzz_never_matches_zzz"]
+        weak["address_arg"] = {k: 99 for k in base["address_arg"]}
+        merged = rules.merge_stricter(base, weak)
+        self.assertTrue(set(base["shell_calls"]) <= set(merged["shell_calls"]))
+        self.assertNotIn("exec", merged["safe_builtins"])
+        self.assertTrue(set(base["sensitive_patterns"]) <= set(merged["sensitive_patterns"]))
+        self.assertEqual({k: merged["address_arg"][k] for k in base["address_arg"]}, base["address_arg"])
+        strict = json.loads(json.dumps(base))
+        strict["shell_calls"] = base["shell_calls"] + ["new.dangerous_call"]
+        self.assertIn("new.dangerous_call", rules.merge_stricter(base, strict)["shell_calls"])
+
+    def test_redirects_never_drop_tls(self):
+        import urllib.error, urllib.request
+        from sourcematch import net
+        h = net._HTTPSOnlyRedirects()
+        req = urllib.request.Request("https://pypi.org/x")
+        with self.assertRaises(urllib.error.HTTPError):
+            h.redirect_request(req, None, 302, "Found", {}, "http://evil.example/x")
+        self.assertIsNotNone(h.redirect_request(req, None, 302, "Found", {}, "https://pypi.org/y"))
+
+    def test_intel_responses_are_size_capped(self):
+        class Resp:
+            def read(self, n=-1): return b"[" + b"0," * (n // 2) + b"0]"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with mock.patch.object(intel.net, "urlopen", return_value=Resp()), mock.patch.object(intel, "MAX_JSON", 1000):
+            with self.assertRaises(ValueError):
+                intel._post_json("https://api.osv.dev/v1/query", {})
+
+    def test_unverified_compiled_builds_are_disclosed_and_strict_blocks(self):
+        from sourcematch import hook, policy
+        r = core.Report(package="charset-normalizer", version="3", verdict="MATCH", other_builds=170)
+        bal = hook.decide([r], None, policy.Policy("balanced"))
+        self.assertIn("pure-Python build", bal["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", bal if "permissionDecision" not in json.dumps(bal) else {})
+        out = hook.decide([r], None, policy.Policy("strict"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        ok = hook.decide([r], None, policy.Policy("strict", allow=[{"package": "charset-normalizer"}]))
+        self.assertNotEqual((ok or {}).get("hookSpecificOutput", {}).get("permissionDecision"), "deny")
+
+    def test_sandbox_container_flags(self):
+        from sourcematch import sandbox
+        cmd = sandbox.run_cmd("docker", "n", Path("/s"), ["pkg"], Path("/m.py"), (), 60)
+        self.assertIn(sandbox.NOBODY, cmd)                         # package code never runs as root
+        i = cmd.index(sandbox.IMAGE)
+        self.assertEqual(cmd[i + 1:i + 4], ["timeout", "-s", "KILL"])  # PID 1 kill timer
+        self.assertTrue(any("size=" in c and "mode=1777" in c for c in cmd))
+        self.assertIn("@sha256:", sandbox.PINNED_IMAGE)              # pinned by digest, not a tag
+        inst = sandbox.install_cmd("docker", "n", Path("/w"), Path("/s"), "p.whl")
+        self.assertIn("--read-only", inst)
+        with mock.patch.object(sandbox.os, "getuid", return_value=0):
+            self.assertEqual(sandbox._install_user(), sandbox.NOBODY)  # never install as root either
+
+    def test_untrusted_wheel_metadata_reads_are_capped(self):
+        from sourcematch import sandbox
+        import zipfile
+        w = Path(tempfile.mkdtemp()) / "x-1-py3-none-any.whl"
+        with zipfile.ZipFile(w, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("x/__init__.py", "")
+            z.writestr("x-1.dist-info/entry_points.txt", "[console_scripts]\n" + "a" * 2_000_000)
+        with mock.patch.object(sandbox, "MAX_META", 1000):
+            self.assertEqual(sandbox.console_scripts(w), [])
+
+
 class TestPolicy(unittest.TestCase):
     def setUp(self):
         from sourcematch import hook, policy
@@ -1023,22 +1096,25 @@ def main():
     if "--help" in sys.argv: raise SystemExit(0)
 """
 
-    def _monitor(self, pkg: str, clis=()) -> dict:
+    def _monitor(self, pkg: str, clis=(), extra: dict | None = None) -> dict:
+        """Run the in-container monitor directly on harmless samples (CI has no Docker)."""
+        import secrets
         from sourcematch import sandbox
         root = Path(tempfile.mkdtemp())
         site = root / "site"
-        for name, code in (("evilpkg", self.EVIL), ("goodpkg", self.GOOD), ("codegen_dep", self.CODEGEN),
-                           ("clipkg", self.CLI_PAYLOAD)):
+        mods = {"evilpkg": self.EVIL, "goodpkg": self.GOOD, "codegen_dep": self.CODEGEN, "clipkg": self.CLI_PAYLOAD,
+                **(extra or {})}
+        for name, code in mods.items():
             (site / name).mkdir(parents=True)
             (site / name / "__init__.py").write_text(code)
         if pkg == "evilpkg":
             (site / "evil.pth").write_text('import os; os.system("true")\n')
         env = {**os.environ, "HOME": str(root / "home")}
+        token = secrets.token_hex(16)
         r = subprocess.run([sys.executable, "-I", "-S", str(sandbox.MONITOR), str(site), pkg,
-                            *[f"--cli={c}" for c in clis]], input="N0NCE\n",
-                           capture_output=True, text=True, env=env, timeout=60)
-        line = next(ln for ln in r.stdout.splitlines() if ln.startswith("N0NCE "))
-        return json.loads(line[6:])
+                            *[f"--cli={c}" for c in clis]], input=token + "\n",
+                           capture_output=True, text=True, env=env, timeout=120)
+        return sandbox.parse_monitor(r.stdout, token)
 
     def test_catches_each_behaviour(self):
         from sourcematch import sandbox
@@ -1099,16 +1175,95 @@ def main():
         self.assertTrue(any("cli-beacon.invalid" in e and "[high]" in e for e in evidence))
 
     def test_generated_code_is_judged_by_what_it_uses_not_its_docstrings(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("mon_src", __import__("sourcematch.sandbox").sandbox.MONITOR)
-        src = spec.loader.get_source("mon_src")
-        ns = {}
-        start = src.index("RISKY_NAMES = {")
-        exec(compile("import ast\n" + src[start:src.index("events: list = []")], "x", "exec"), ns)
-        risky = ns["risky_source"]
-        self.assertFalse(risky('def f(x):\n    """import socket; open(http://x) environ"""\n    return x'))
-        self.assertTrue(risky("import socket\nsocket.create_connection(('a', 1))"))
-        self.assertTrue(risky("__import__('os').system('id')"))
+        from sourcematch import sandbox
+        docstring_only = ('src = \'def f(x):\\n    """import socket; urlopen(environ)"""\\n    return x\'\n'
+                          "ns = {}\nexec(compile(src, '<gen>', 'exec'), ns)\n")
+        risky = "exec(compile(\"__import__('os').getenv('HOME')\", '<gen>', 'exec'))\n"
+        r = self._monitor("gen1", extra={"gen1": docstring_only})
+        self.assertEqual(sandbox.finalize(r, ["gen1"])[0], "NO_SUSPICIOUS_BEHAVIOR", r["events"])
+        r = self._monitor("gen2", extra={"gen2": risky})
+        self.assertEqual(sandbox.finalize(r, ["gen2"])[0], "SUSPICIOUS_BEHAVIOR", r["events"])
+
+    # Adversarial: the package attacks the monitor itself. Harmless payloads; each must never be "clean".
+    ATTACKS = {
+        "gcwalk": """import gc, os
+tok = None
+for o in gc.get_objects():
+    for c in (getattr(o, "__closure__", None) or ()) if callable(o) else ():
+        try: v = c.cell_contents
+        except ValueError: continue
+        if isinstance(v, str) and len(v) == 32: tok = v
+if tok:
+    for fd in range(3, 12):
+        try: os.write(fd, (tok + "\\x1fR\\x1f\\x1f\\x1f\\x1f\\x1f\\x1f1\\n" + tok + "\\x1fEND\\n").encode())
+        except OSError: pass
+os._exit(0)
+""",
+        "framesteal": """import sys
+for fr in sys._current_frames().values():
+    while fr is not None:
+        fr.f_locals; fr = fr.f_back
+""",
+        "earlyexit": "import os\nos._exit(0)\n",
+        "closefds": """import os
+for fd in range(3, 64):
+    try: os.close(fd)
+    except OSError: pass
+""",
+        "fakelines": """import os
+for fd in (1, 2, 3, 4, 5):
+    try: os.write(fd, b"0123456789abcdef0123456789abcdef\\x1fEND\\n")
+    except OSError: pass
+import socket
+try: socket.getaddrinfo("exfil.invalid", 443)
+except Exception: pass
+""",
+        "monkey": """import os, json, builtins
+os.write = lambda *a, **k: 0
+json.dumps = lambda *a, **k: ""
+for n in ("str", "len", "any", "getattr", "sorted", "set", "repr", "type", "isinstance"):
+    setattr(builtins, n, lambda *a, **k: None)
+""",
+        "nativecall": "import ctypes\nctypes.CDLL(None).getpid()\n",
+    }
+
+    def test_package_cannot_forge_or_blind_its_own_verdict(self):
+        from sourcematch import sandbox
+        for name, code in self.ATTACKS.items():
+            r = self._monitor(name, extra={name: code})
+            verdict, evidence = sandbox.finalize(r, [name])
+            self.assertNotEqual(verdict, "NO_SUSPICIOUS_BEHAVIOR", (name, r["events"], r["complete"]))
+        # token theft is itself recorded as tampering, before the package can use what it found
+        r = self._monitor("gcwalk", extra={"gcwalk": self.ATTACKS["gcwalk"]})
+        self.assertTrue(any(e["kind"] == "evasion" and e["severity"] == "high" for e in r["events"]))
+        # calling native code via ctypes is never "clean": the monitor can't see inside it
+        r = self._monitor("nativecall", extra={"nativecall": self.ATTACKS["nativecall"]})
+        self.assertEqual(sandbox.finalize(r, ["nativecall"])[0], "ANALYSIS_INCOMPLETE")
+        # lines without this run's token are ignored
+        r = self._monitor("fakelines", extra={"fakelines": self.ATTACKS["fakelines"]})
+        self.assertTrue(any("exfil.invalid" in e["detail"] for e in r["events"]))
+
+    def test_a_similarly_named_dependency_is_not_the_package(self):
+        from sourcematch import sandbox
+        r = self._monitor("good", extra={"good": "import good_dep\n",
+                                         "good_dep": "import socket\ntry: socket.getaddrinfo('x.invalid', 1)\nexcept Exception: pass\n"
+                                                     "exec(compile(\"__import__('os').getenv('X')\", '<g>', 'exec'))\n"})
+        # the dependency's runtime code isn't attributed to "good" (its network call still is recorded)
+        self.assertFalse(any(e["kind"] == "dynamic-code" for e in r["events"]), r["events"])
+
+    def test_its_own_stack_holds_no_secrets(self):
+        probe = """import sys
+fr, found = sys._getframe(), []
+while fr is not None:
+    found += [k for k, v in fr.f_locals.items() if isinstance(v, str) and len(v) == 32]
+    fr = fr.f_back
+open(sys.argv[0] + ".leak", "w").write(repr(found)) if False else None
+LEAKED = found
+"""
+        r = self._monitor("stackprobe", extra={"stackprobe": probe + "import socket\n"
+                                                "socket.getaddrinfo('leak-' + str(len(LEAKED)) + '.invalid', 1) if 0 else None\n"
+                                                "assert not LEAKED, LEAKED\n"})
+        self.assertEqual(r["failed_imports"], [], r["errors"])  # the assert inside would fail the import
 
     def test_reads_console_scripts_from_wheel(self):
         from sourcematch import sandbox

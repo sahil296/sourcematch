@@ -34,6 +34,7 @@ def compact(r) -> dict:
     adv = d.get("advisories") or {}
     out = {
         "package": d["package"], "version": d["version"], "verdict": d["verdict"], "sha256": d.get("sha256"),
+        "unverified_compiled_builds": d.get("other_builds", 0),
         "repo": d["repo"], "tag": d["tag"], "commit": d.get("commit"), "error": d["error"], "findings": d["findings"],
         "known_malicious": adv.get("malicious", []),
         "vulnerabilities": [v["id"] for v in adv.get("vulnerabilities", [])],
@@ -46,6 +47,8 @@ def compact(r) -> dict:
     prov = d.get("provenance") or {}
     if prov.get("ok"):
         out["provenance"] = prov["publishers"][0] if prov.get("attested") else "none"
+        if prov.get("attested"):
+            out["signature_verified"] = prov.get("verified")
     if adv and not adv.get("ok", True):
         out["intel_error"] = adv.get("error")
     return out

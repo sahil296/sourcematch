@@ -351,6 +351,8 @@ def decide(reports, plan: InstallPlan | None = None, policy=None) -> dict | None
     bad = [r for r in reports if r.verdict in ("KNOWN_MALICIOUS", "MISMATCH") and id(r) not in excepted]
     unverified = [r for r in reports if r.verdict == "UNVERIFIED" and id(r) not in excepted]
     ok = [r for r in reports if r.verdict in ("MATCH", "MINOR_DIFFS")]
+    # Verified the pure-Python wheel, but pip will likely install a compiled one: that file wasn't checked.
+    builds = [r for r in ok if getattr(r, "other_builds", 0) and not exception_for(policy, r)]
     allowed = [r for r in reports if id(r) in excepted]
     intel_down = any(r.advisories and not r.advisories.get("ok", True) for r in reports)
 
@@ -370,9 +372,12 @@ def decide(reports, plan: InstallPlan | None = None, policy=None) -> dict | None
     if bad:
         lines = "; ".join(why(r) for r in bad)
         return _deny(lines, lines)
-    if policy.strict and (unverified or concerns or intel_down):
+    if policy.strict and (unverified or concerns or intel_down or builds):
         reasons = [f"{len(unverified)} package(s) couldn't be verified: " + ", ".join(unv(r) for r in unverified[:4])
                    ] if unverified else []
+        if builds:
+            reasons.append("the compiled builds pip installs weren't verified for "
+                           + ", ".join(r.package for r in builds[:4]))
         reasons += concerns[:4]
         if intel_down:
             reasons.append("the malware database couldn't be reached")
@@ -390,6 +395,9 @@ def decide(reports, plan: InstallPlan | None = None, policy=None) -> dict | None
         parts.append("malware database unreachable, so known-malware checks were skipped")
     if ok:
         parts.append(f"{len(ok)} verified")
+    if builds:
+        parts.append("only the pure-Python build was verified for " + ", ".join(r.package for r in builds[:4])
+                     + " (pip may install a compiled build)")
     if allowed:
         parts.append("allowed by your exception: " + ", ".join(
             f"{r.package} {r.version} ({excepted[id(r)].get('reason', 'no reason given')})" for r in allowed[:4]))
@@ -401,7 +409,7 @@ def decide(reports, plan: InstallPlan | None = None, policy=None) -> dict | None
     if not parts:
         return None
     msg = "sourcematch: " + "; ".join(parts)
-    clean = not (unverified or hist or intel_down or concerns or allowed or policy.notes)
+    clean = not (unverified or hist or intel_down or concerns or allowed or policy.notes or builds)
     out = {"systemMessage": ("✔ " if clean else "⚠ ") + msg}
     if unverified or hist or concerns:
         out["hookSpecificOutput"] = {

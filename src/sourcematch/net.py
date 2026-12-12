@@ -14,6 +14,7 @@ import os
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.request
 
 CONNECT_TIMEOUT = 5.0  # per address
@@ -49,7 +50,17 @@ class _HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_HTTPSConnection, req, context=self._context)
 
 
-_opener = urllib.request.build_opener(_HTTPSHandler(context=ssl.create_default_context()))
+class _HTTPSOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only to https: a redirect must never silently drop TLS."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.HTTPError(newurl, code, f"refusing redirect to non-https URL: {newurl}",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_HTTPSHandler(context=ssl.create_default_context()),
+                                      _HTTPSOnlyRedirects())
 
 
 def urlopen(req, timeout: float = 30):

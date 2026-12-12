@@ -68,6 +68,7 @@ class Report:
     tag: str | None = None
     commit: str | None = None        # exact source commit from a signed PyPI attestation
     sha256: str | None = None        # digest of the exact artifact that was analysed
+    other_builds: int = 0            # platform-specific wheels pip may install instead (not verified)
     verdict: str = "UNKNOWN"
     error: str | None = None
     files: list[FileResult] = field(default_factory=list)
@@ -548,6 +549,8 @@ def check(spec: str, use_intel: bool = True) -> Report:
         report.verdict = verdict(report)
         return report
     report.wheel = wheel["filename"]
+    report.other_builds = sum(1 for f in files if f["filename"].endswith(".whl")
+                              and not f["filename"].endswith("-none-any.whl"))
     report.repo = find_repo(info)
 
     if use_intel:

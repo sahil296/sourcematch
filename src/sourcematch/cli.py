@@ -51,6 +51,8 @@ def reason(r: Report) -> str:
     else:
         n = sum(r.counts().values())
         text = f"{n} file{'s' if n != 1 else ''} match source"
+    if r.other_builds:
+        text += f" - pure-Python build only; {r.other_builds} compiled build(s) not verified"
     if r.history:
         bad = ", ".join(v for m in r.history for v in m.get("versions", [])[:2]) or "an earlier release"
         text += f" - note: this project once shipped malware ({bad}, {r.history[0]['id']})"
@@ -290,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
     if pol.strict:  # strict: anything not verified fails the run (useful in CI)
         blocked += [r for r in reports if r.verdict == "UNVERIFIED" and not exception_for(pol, r)]
         blocked += [r for r in reports if r.advisories and not r.advisories.get("ok", True)]
+        blocked += [r for r in reports if r.other_builds and r.verdict in ("MATCH", "MINOR_DIFFS")
+                    and not exception_for(pol, r)]
         if blocked and not a.json:
             print(c(COLORS["MISMATCH"], f"strict policy: failing because {len(set(map(id, blocked)))} "
                     "package(s) are blocked or unverified"))

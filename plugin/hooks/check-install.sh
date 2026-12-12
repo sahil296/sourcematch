@@ -23,7 +23,7 @@ cant_check() {
   exit 0
 }
 command -v uvx >/dev/null 2>&1 || cant_check "uv is not installed (https://docs.astral.sh/uv/)"
-out=$(printf '%s' "$input" | uvx --from "git+https://github.com/sahil296/sourcematch@v0.7.0" sourcematch hook)
+out=$(printf '%s' "$input" | uvx --from "git+https://github.com/sahil296/sourcematch@v0.8.0" sourcematch hook)
 rc=$?
 [ -n "$out" ] && { printf '%s\n' "$out"; exit 0; }
 [ "$rc" -ne 0 ] && cant_check "it failed to start (exit $rc)"

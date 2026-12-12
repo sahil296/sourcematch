@@ -58,7 +58,12 @@ def validate(d: dict) -> list[str]:
         if not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
             errs.append(f"{k} must be a non-empty list of regex strings")
             continue
+        if len(v) > 300:
+            errs.append(f"{k}: too many patterns")
         for pat in v:
+            if len(pat) > 400:
+                errs.append(f"{k}: pattern too long")
+                continue
             try:
                 rx = re.compile(pat, re.I)
             except re.error as e:
@@ -73,6 +78,22 @@ def bundled() -> dict:
     return json.loads(files("sourcematch").joinpath("rules.json").read_text())
 
 
+def merge_stricter(base: dict, remote: dict) -> dict:
+    """Downloaded rules can only ADD detection, never remove it: if the rules source (the project's
+    GitHub) were ever compromised, it still couldn't switch detection off for everyone.
+    Lists and regexes are unioned with the bundled ones, the safe-builtins allowlist can only shrink,
+    and bundled argument positions can't be changed."""
+    out = dict(base)
+    for k in LIST_KEYS + REGEX_KEYS:
+        if k == "safe_builtins":
+            out[k] = [x for x in base[k] if x in set(remote.get(k, []))]  # allowlist: intersection
+        else:
+            out[k] = list(dict.fromkeys(base[k] + [x for x in remote.get(k, []) if isinstance(x, str)]))
+    out["address_arg"] = {**{k: v for k, v in remote.get("address_arg", {}).items()}, **base["address_arg"]}
+    out["version"], out["updated"] = remote["version"], remote.get("updated", base.get("updated"))
+    return out
+
+
 def load_rules() -> dict:
     base = bundled()
     user = home() / "rules.json"
@@ -80,8 +101,8 @@ def load_rules() -> dict:
         try:
             d = json.loads(user.read_text())
             if not validate(d) and d["version"] > base["version"]:
-                return d
-        except (OSError, ValueError):
+                return merge_stricter(base, d)
+        except (OSError, ValueError, KeyError, TypeError):
             pass  # corrupt local copy: fall back to bundled, never crash a scan
     return base
 

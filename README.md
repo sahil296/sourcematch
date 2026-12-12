@@ -180,7 +180,7 @@ policy file falls back to strict, never to off. Every hook decision is logged to
   publisher still comes from PyPI.
 - **The sandbox watches install, import and each command's `--help`.** It needs Docker or Podman (it refuses to
   run without one), and takes 10–60 s, so it isn't part of automatic blocking. Code that waits, detects
-  sandboxes, or only runs for specific arguments or function calls can stay hidden.
+  sandboxes, or only runs for specific arguments or function calls can stay hidden. See the security model below.
 - **Automatic blocking** works in Claude Code, Codex, Cursor and Gemini CLI. VS Code, Windsurf and Claude Desktop
   can call sourcematch as a tool.
 - **The hook sees shell commands, not every install.** It follows `bash -c`, `eval`, `env`/`timeout`/`sudo`
@@ -189,6 +189,41 @@ policy file falls back to strict, never to off. Every hook decision is logged to
   runs, a `Makefile`, a Dockerfile or an IDE button. For full coverage, also run `sourcematch` in CI.
 - **Dependencies are resolved without building anything** (`uv pip compile --no-build`, against PyPI). A package
   whose dependencies can only be learned by running its `setup.py` is checked itself, but not its dependencies.
+
+<details>
+<summary><b>🔒 Security model</b></summary>
+
+**What runs where.** sourcematch never runs package code on your machine. Release-vs-source checks,
+provenance and the code scanner only read files. `sourcematch deep` runs package code only inside a
+container:
+
+- package code runs as `nobody`, with no capabilities, `no-new-privileges`, a read-only filesystem,
+  no network (IPv4, IPv6, DNS and cloud metadata all unreachable), no host folders except the
+  installed files (read-only), and limits on processes, memory and `/tmp`
+- the image is pinned by digest, and a kill timer runs as PID 1 so the container dies on schedule
+  even if sourcematch crashes
+- dependencies are installed from wheels only (`--only-binary :all:`), so no build script runs
+- `python tests/sandbox_isolation.py` tries 16 escapes against this exact configuration
+
+**What the monitor can and can't see.** It is a CPython audit hook inside the sandboxed process. The
+package runs on threads whose stacks hold nothing of the monitor's; the token that authenticates the
+report, the output channel and the hook live only on the main thread. Every event is written out the
+moment it happens, so it can't be taken back, and the result is never "clean" unless the monitor
+finished and wrote its end marker. Reaching the monitor's state needs `gc.get_objects` or
+`sys._current_frames`, and those calls are themselves reported as tampering.
+Native code (C extensions, ctypes) is invisible to an audit hook: a run where the package used it is
+reported as *analysis incomplete*, never clean.
+
+**What it doesn't defend against.** A container shares the host kernel: a package exploiting a kernel
+bug from native code is out of scope. For packages you assume are hostile, run sourcematch inside a VM.
+"No suspicious behaviour" means nothing suspicious happened in what was tested, not that a package is
+safe.
+
+**Updates can't weaken it.** Detection rules downloaded from this repository can only add detection;
+they can't remove patterns or extend allowlists. Redirects that would drop HTTPS are refused, and
+every download has a size limit.
+
+</details>
 
 <details>
 <summary><b>🧪 Development</b></summary>
@@ -202,6 +237,7 @@ python tests/fuzz_lab.py            # randomized attacks, new seed every run
 python tests/real_world_fp.py       # false alarms on real packages
 python tests/known_malware.py       # real malware from OpenSSF
 python tests/test_mcp.py            # MCP server end to end
+python tests/sandbox_isolation.py   # container escape probes (needs Docker or Podman)
 ```
 
 **Layout:** `src/` holds the tool, `tests/` the test suites, and `plugin/` the Claude Code plugin (MCP server, install hook, skill).
