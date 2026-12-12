@@ -7,6 +7,7 @@ Network calls are replaced with recorded responses so these run offline.
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -614,6 +615,254 @@ git+https://github.com/x/y
 --index-url https://x
 """
         self.assertEqual(core.parse_requirements(text), ["requests==2.32.3", "flask", "rich==13.0.0"])
+
+
+class TestAttestedSource(unittest.TestCase):
+    """Releases with no git tag are checked against the commit named in their signed attestation."""
+    CERT = Path(__file__).parent / "data" / "sampleproject-4.0.0-fulcio.der"  # real cert served by PyPI
+
+    def test_reads_commit_from_real_fulcio_cert(self):
+        self.assertEqual(intel.cert_source(self.CERT.read_bytes()), {
+            "source_repo": "https://github.com/pypa/sampleproject",
+            "source_commit": "621e4974ca25ce531773def586ba3ed8e736b3fc",
+            "source_ref": "refs/heads/main"})
+
+    def test_garbage_cert_is_harmless(self):
+        for junk in (b"", b"\x30", b"\x30\x84\xff\xff\xff\xff", os.urandom(300)):
+            self.assertIsInstance(intel.cert_source(junk), dict)
+
+    def test_repo_hosts(self):
+        r = intel.repo_id
+        self.assertEqual(r("https://github.com/A/B.git/"), "github.com/a/b")
+        self.assertEqual(r("https://gitlab.com/grp/sub/proj/-/tree/main"), "gitlab.com/grp/sub/proj")
+        self.assertEqual(r("https://codeberg.org/x/y"), "codeberg.org/x/y")
+        self.assertEqual(r("https://bitbucket.org/a/b/src/master/"), "bitbucket.org/a/b")
+        self.assertIsNone(r("https://example.com/a/b"))
+        self.assertEqual(core.find_repo({"project_urls": {"Source": "https://gitlab.com/Inkscape/extensions"}}),
+                         "https://gitlab.com/Inkscape/extensions")
+
+    def _check(self, subjects, wheel_sha="aa" * 32):
+        meta = {"info": {"name": "demo", "version": "1.0", "project_urls": {"Source": "https://github.com/o/demo"}},
+                "urls": [{"filename": "demo-1.0-py3-none-any.whl", "url": "https://x/demo.whl",
+                          "digests": {"sha256": wheel_sha}}]}
+        prov = {"ok": True, "attested": True, "publishers": [{
+            "kind": "GitHub", "repository": "o/demo", "source_repo": "https://github.com/o/demo",
+            "source_commit": "c" * 40, "subject_sha256": subjects}]}
+        cloned = []
+        with mock.patch.object(core, "pypi_meta", return_value=meta), \
+             mock.patch("sourcematch.intel.osv", return_value={"ok": True, "malicious": [], "vulns": []}), \
+             mock.patch("sourcematch.intel.provenance", return_value=prov), \
+             mock.patch.object(core, "clone_commit", side_effect=lambda r, c, d: cloned.append(c)), \
+             mock.patch.object(core, "find_tag", return_value=None), \
+             mock.patch.object(core, "http_get", return_value=b"not the wheel"):
+            return core.check("demo==1.0"), cloned
+
+    def test_uses_attested_commit_when_bound_to_this_wheel(self):
+        r, cloned = self._check(["aa" * 32])
+        self.assertEqual(cloned, ["c" * 40])
+        self.assertEqual(r.commit, "c" * 40)
+        self.assertIn("sha256", r.error or "")  # then the download is still hash-checked (mock bytes fail)
+
+    def test_attestation_for_another_file_is_flagged_not_trusted(self):
+        r, cloned = self._check(["bb" * 32])
+        self.assertEqual(cloned, [])
+        self.assertIsNone(r.commit)
+        self.assertTrue(any("different file" in f for f in r.findings))
+
+
+class TestDeepSandbox(unittest.TestCase):
+    """`sourcematch deep`: package code only ever runs inside a hardened container."""
+    EVIL = """# INERT sample: attempts each behaviour against nothing real
+import base64, os, socket, subprocess, sys, threading, time
+try: open(os.path.expanduser("~/.ssh/id_rsa")).read()
+except Exception: pass
+try: socket.getaddrinfo("exfil.invalid", 443)
+except Exception: pass
+os.system("true")
+exec(base64.b64decode(b"aW1wb3J0IHNvY2tldA=="))          # 'import socket' hidden in base64
+open(os.path.expanduser("~/.bashrc"), "a").close()
+def later():
+    time.sleep(0.5)
+    try: socket.gethostbyname("beacon.invalid")
+    except Exception: pass
+threading.Thread(target=later, daemon=True).start()
+"""
+    GOOD = """import dataclasses, collections, json
+import codegen_dep
+import missing_required_dep as dep
+try:
+    import optional_dep
+except ImportError:
+    optional_dep = None
+@dataclasses.dataclass
+class Cfg:
+    a: int = 1
+P = collections.namedtuple("P", "x y")
+F = codegen_dep.make(3)
+dep.configure(level=1)
+"""
+    CODEGEN = """def make(n):
+    ns = {}
+    exec(f"def f():\\n    return {n}", ns)
+    return ns["f"]
+"""
+
+    def _monitor(self, pkg: str) -> dict:
+        from sourcematch import sandbox
+        root = Path(tempfile.mkdtemp())
+        site = root / "site"
+        for name, code in (("evilpkg", self.EVIL), ("goodpkg", self.GOOD), ("codegen_dep", self.CODEGEN)):
+            (site / name).mkdir(parents=True)
+            (site / name / "__init__.py").write_text(code)
+        if pkg == "evilpkg":
+            (site / "evil.pth").write_text('import os; os.system("true")\n')
+        env = {**os.environ, "HOME": str(root / "home")}
+        r = subprocess.run([sys.executable, "-I", "-S", str(sandbox.MONITOR), str(site), pkg], input="N0NCE\n",
+                           capture_output=True, text=True, env=env, timeout=60)
+        line = next(ln for ln in r.stdout.splitlines() if ln.startswith("N0NCE "))
+        return json.loads(line[6:])
+
+    def test_catches_each_behaviour(self):
+        from sourcematch import sandbox
+        verdict, evidence = sandbox.judge(self._monitor("evilpkg")["events"])
+        self.assertEqual(verdict, "SUSPICIOUS_BEHAVIOR")
+        text = "\n".join(evidence)
+        for expect in (".ssh/id_rsa", "DNS lookup exfil.invalid", "runs: true", ".bashrc",
+                       "beacon.invalid", "dynamic-code", "install (.pth files)"):
+            self.assertIn(expect, text)
+
+    def test_ordinary_package_is_clean(self):
+        from sourcematch import sandbox
+        r = self._monitor("goodpkg")
+        self.assertEqual(sandbox.judge(r["events"])[0], "NO_SUSPICIOUS_BEHAVIOR", r["events"])
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(r["stubbed"], ["missing_required_dep"])  # the optional one is NOT stubbed
+
+    def test_refuses_without_container_runtime(self):
+        from sourcematch import sandbox
+        with mock.patch.object(sandbox, "runtime", return_value=None), \
+             mock.patch.object(sandbox, "_run", side_effect=AssertionError("must not run")):
+            r = sandbox.deep("requests")
+            self.assertFalse(r["ok"])
+            self.assertIn("Nothing was run", r["error"])
+            self.assertFalse(sandbox.deep_wheel("/x/y.whl")["ok"])
+
+    def test_run_container_is_locked_down(self):
+        from sourcematch import sandbox
+        cmd = sandbox.run_cmd("docker", "n", Path("/s"), ["pkg"])
+        for flag in (["--network", "none"], ["--read-only"], ["--cap-drop", "ALL"],
+                     ["--security-opt", "no-new-privileges"]):
+            self.assertTrue(any(cmd[i:i + len(flag)] == flag for i in range(len(cmd))), flag)
+        self.assertIn("/s:/site:ro", cmd)
+        mounts = [cmd[i + 1] for i, x in enumerate(cmd) if x == "-v"]
+        self.assertEqual(len(mounts), 2)               # only the installed files and the monitor
+        self.assertTrue(all(m.endswith(":ro") for m in mounts))
+        inst = sandbox.install_cmd("docker", "n", Path("/w"), Path("/s"), "p.whl")
+        self.assertIn("--only-binary", inst)          # dependencies are unpacked, never built/executed
+
+    def test_top_levels(self):
+        from sourcematch import sandbox
+        import zipfile
+        w = Path(tempfile.mkdtemp()) / "x-1-py3-none-any.whl"
+        with zipfile.ZipFile(w, "w") as z:
+            z.writestr("pkg/__init__.py", "")
+            z.writestr("mod.py", "")
+            z.writestr("x-1.dist-info/RECORD", "")
+        self.assertEqual(sandbox.top_levels(w), ["mod", "pkg"])
+
+
+class TestAgentHooks(unittest.TestCase):
+    """Install blocking for Codex, Gemini CLI and Cursor: each speaks its own hook dialect."""
+    DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": "evil==1.0 is KNOWN_MALICIOUS"},
+            "systemMessage": "blocked evil"}
+    WARN = {"systemMessage": "warning: x unverified"}
+
+    def setUp(self):
+        from sourcematch import clients, hook
+        self.c, self.h = clients, hook
+        self.home = Path(tempfile.mkdtemp())
+        self._old = {k: os.environ.get(k) for k in ("HOME", "SOURCEMATCH_HOME")}
+        os.environ["HOME"] = str(self.home)
+        os.environ["SOURCEMATCH_HOME"] = str(self.home / ".sourcematch")
+
+    def tearDown(self):
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def test_reads_each_dialect(self):
+        cmd = "pip install requests"
+        self.assertEqual(self.h.read_event({"tool_name": "Bash", "tool_input": {"command": cmd}}, "claude")[0], cmd)
+        self.assertEqual(self.h.read_event({"tool_name": "Bash", "tool_input": {"command": cmd}}, "codex")[0], cmd)
+        self.assertEqual(self.h.read_event({"tool_name": "run_shell_command", "tool_input": {"command": cmd}},
+                                           "gemini")[0], cmd)
+        self.assertEqual(self.h.read_event({"command": cmd, "workspace_roots": ["/w"]}, "cursor")[0], cmd)
+        # a non-shell tool is never treated as a command
+        self.assertFalse(self.h.read_event({"tool_name": "write_file", "tool_input": {"command": cmd}},
+                                           "gemini")[0])
+
+    def test_deny_is_a_deny_in_every_dialect(self):
+        g = self.h.render(self.DENY, "gemini")
+        self.assertEqual(g["decision"], "deny")
+        self.assertIn("KNOWN_MALICIOUS", g["reason"])
+        cu = self.h.render(self.DENY, "cursor")
+        self.assertEqual(cu["permission"], "deny")
+        self.assertIn("KNOWN_MALICIOUS", cu["agent_message"])
+        for f in ("claude", "codex"):
+            self.assertEqual(self.h.render(self.DENY, f)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_warnings_and_silence_never_block(self):
+        self.assertEqual(self.h.render(self.WARN, "gemini")["decision"], "allow")
+        self.assertEqual(self.h.render(self.WARN, "cursor")["permission"], "allow")
+        self.assertIsNone(self.h.render(None, "gemini"))
+        # Cursor treats bad/missing output as allow, but we always answer with valid JSON
+        self.assertEqual(self.h.render(None, "cursor"), {"permission": "allow"})
+
+    def test_guard_keeps_other_hooks_and_removes_cleanly(self):
+        f = self.home / ".gemini" / "settings.json"
+        f.parent.mkdir(parents=True)
+        mine = {"matcher": "write_file", "hooks": [{"name": "lint", "type": "command", "command": "lint.sh"}]}
+        f.write_text(json.dumps({"theme": "dark", "hooks": {"BeforeTool": [mine]}}))
+        self.assertEqual(self.c.install_guard("gemini", ["uvx"], False), "hook added")
+        self.assertEqual(self.c.install_guard("gemini", ["uvx"], False), "hook already set up")
+        d = json.loads(f.read_text())
+        self.assertEqual(d["theme"], "dark")
+        self.assertEqual(len(d["hooks"]["BeforeTool"]), 2)
+        self.assertEqual(d["hooks"]["BeforeTool"][1]["hooks"][0]["timeout"], 120000)  # Gemini counts ms
+        self.assertEqual(self.c.install_guard("gemini", None, False), "hook removed")
+        self.assertEqual(json.loads(f.read_text())["hooks"]["BeforeTool"], [mine])
+
+    def test_cursor_file_gets_version_and_matcher(self):
+        self.c.install_guard("cursor", ["uvx"], False)
+        d = json.loads((self.home / ".cursor" / "hooks.json").read_text())
+        self.assertEqual(d["version"], 1)
+        e = d["hooks"]["beforeShellExecution"][0]
+        self.assertIn("check-install.sh", e["command"])
+        self.assertTrue(e["command"].endswith(" cursor"))
+
+    def test_guard_script_fails_open_and_pins_version(self):
+        self.c.install_guard("codex", ["/opt/uvx", "--from", "git+https://github.com/x/y@v9", "sourcematch-mcp"],
+                             False)
+        s = (self.home / ".sourcematch" / "hooks" / "check-install.sh").read_text()
+        self.assertIn('--format "$fmt"', s)
+        self.assertIn("@v9", s)
+        self.assertIn('[ ! -x "/opt/uvx" ]', s)  # missing uvx -> allow, never break the agent
+        # runs without uvx: must exit 0 quietly for a non-install command and for an install
+        for cmd in ("git status", "pip install requests"):
+            r = subprocess.run(["sh", str(self.home / ".sourcematch" / "hooks" / "check-install.sh"), "cursor"],
+                               input=json.dumps({"command": cmd}), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(json.loads(r.stdout)["permission"], "allow")
+
+    def test_never_touches_unparseable_hooks_file(self):
+        f = self.home / ".codex" / "hooks.json"
+        f.parent.mkdir(parents=True)
+        f.write_text("// my notes\n{}")
+        self.assertIn("skipped", self.c.install_guard("codex", ["uvx"], False))
+        self.assertEqual(f.read_text(), "// my notes\n{}")
 
 
 if __name__ == "__main__":

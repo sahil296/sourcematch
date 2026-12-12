@@ -72,7 +72,7 @@ class History:
         cur.execute(
             "INSERT INTO scans (package, version, wheel, repo, tag, verdict, error, scanned_at) "
             "VALUES (?,?,?,?,?,?,?,?)",
-            (report.package.lower(), report.version, report.wheel, report.repo, report.tag,
+            (report.package.lower(), report.version, report.wheel, report.repo, report.tag or report.commit,
              report.verdict, report.error, time.time()))
         scan_id = cur.lastrowid
         for f in report.files:

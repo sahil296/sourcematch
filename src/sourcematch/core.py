@@ -65,6 +65,7 @@ class Report:
     wheel: str | None = None
     repo: str | None = None
     tag: str | None = None
+    commit: str | None = None        # exact source commit from a signed PyPI attestation
     verdict: str = "UNKNOWN"
     error: str | None = None
     files: list[FileResult] = field(default_factory=list)
@@ -98,11 +99,9 @@ def pypi_meta(name: str, version: str | None) -> dict:
     return json.loads(http_get(url))
 
 
-GITHUB_RE = re.compile(r"https?://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+)", re.I)
-
-
 def find_repo(info: dict) -> str | None:
-    """Pick the most likely GitHub source repo from PyPI metadata."""
+    """Pick the most likely source repo (GitHub, GitLab, Codeberg, Bitbucket) from PyPI metadata."""
+    from .intel import repo_id
     candidates: list[tuple[int, str]] = []
     urls = dict(info.get("project_urls") or {})
     if info.get("home_page"):
@@ -111,16 +110,19 @@ def find_repo(info: dict) -> str | None:
     for key, url in urls.items():
         if not url:
             continue
-        m = GITHUB_RE.match(url.strip())
-        if not m:
-            continue
-        owner, repo = m.group(1), m.group(2).removesuffix(".git")
-        if owner.lower() in ("sponsors", "orgs"):
+        rid = repo_id(url)
+        if not rid or rid.split("/")[1] in ("sponsors", "orgs"):
             continue
         rank = preferred.index(key.lower()) if key.lower() in preferred else len(preferred)
-        candidates.append((rank, f"https://github.com/{owner}/{repo}"))
+        candidates.append((rank, "https://" + _cased(url, rid)))
     candidates.sort()
     return candidates[0][1] if candidates else None
+
+
+def _cased(url: str, rid: str) -> str:
+    """Keep the URL's original letter case for the repo path (some hosts are case-sensitive)."""
+    m = re.search(re.escape(rid.split("/", 1)[1]), url, re.I)
+    return rid.split("/")[0] + "/" + (m.group(0) if m else rid.split("/", 1)[1])
 
 
 def pick_wheel(release_files: list[dict]) -> dict | None:
@@ -172,6 +174,14 @@ def find_tag(repo: str, name: str, version: str) -> str | None:
 
 def clone_tag(repo: str, tag: str, dest: Path) -> None:
     run_git("clone", "--quiet", "--depth", "1", "--branch", tag, repo, str(dest), timeout=300)
+
+
+def clone_commit(repo: str, sha: str, dest: Path) -> None:
+    """Fetch exactly one commit (GitHub, GitLab, Codeberg and Bitbucket all allow fetch-by-SHA)."""
+    dest.mkdir(parents=True)
+    run_git("init", "--quiet", cwd=dest)
+    run_git("fetch", "--quiet", "--depth", "1", repo, sha, cwd=dest, timeout=300)
+    run_git("checkout", "--quiet", "FETCH_HEAD", cwd=dest)
 
 
 # ---------------------------------------------------------------- compare
@@ -408,7 +418,7 @@ def check(spec: str, use_intel: bool = True) -> Report:
     report.repo = find_repo(info)
 
     if use_intel:
-        from .intel import Cache, osv, provenance, repo_slug
+        from .intel import Cache, osv, provenance, repo_id
         cache = Cache()
         t0 = time.perf_counter()
         report.advisories = osv(info["name"], version, cache)
@@ -422,32 +432,63 @@ def check(spec: str, use_intel: bool = True) -> Report:
         t0 = time.perf_counter()
         report.provenance = provenance(info["name"], version, wheel["filename"], cache)
         report.timed("provenance", t0)
-        attested = {repo_slug("https://github.com/" + (p.get("repository") or ""))
-                    for p in report.provenance.get("publishers", []) if p.get("kind") == "GitHub"} - {None}
-        claimed = repo_slug(report.repo)
+        sha = wheel.get("digests", {}).get("sha256")
+        attested: dict[str, str | None] = {}           # repo id -> commit
+        for p in report.provenance.get("publishers", []):
+            subjects = p.get("subject_sha256") or []
+            if sha and subjects and sha not in subjects:
+                report.findings.append("signed attestation was issued for a different file than this wheel")
+                continue
+            host = {"GitHub": "github.com", "GitLab": "gitlab.com"}.get(p.get("kind"))
+            rid = repo_id(p.get("source_repo")) or (repo_id(f"{host}/{p['repository']}")
+                                                    if host and p.get("repository") else None)
+            if rid:
+                attested[rid] = p.get("source_commit") if subjects else None
+        claimed = repo_id(report.repo)
         if attested and claimed and claimed not in attested:
             report.findings.append(
                 f"signed attestation says this file was built from {sorted(attested)[0]}, "
                 f"but PyPI metadata claims {claimed}")
-        if attested and not report.repo:
-            report.repo = f"https://github.com/{sorted(attested)[0]}"  # trust the signed source
+        if attested and (not report.repo or claimed not in attested):
+            report.repo = "https://" + sorted(attested)[0]  # trust the signed source
+        report.commit = attested.get(repo_id(report.repo) or "")
 
     if not report.repo:
-        report.error = "no GitHub repo found in PyPI metadata"
+        report.error = "no source repository (GitHub/GitLab/Codeberg/Bitbucket) in PyPI metadata"
         report.verdict = verdict(report)
         return report
 
-    t0 = time.perf_counter()
-    try:
-        report.tag = find_tag(report.repo, info["name"], version)
-    except (RuntimeError, subprocess.TimeoutExpired) as e:
-        report.error = str(e)
-    report.timed("git_tags", t0)
-    if not report.tag and not report.error:
-        report.error = f"no git tag found for version {version}"
-    if report.error:
-        report.verdict = verdict(report)
-        return report
+    # Prefer the commit the release was provably built from; fall back to guessing a tag.
+    src_ok = False
+    tmpdir = tempfile.TemporaryDirectory(prefix="sourcematch-")
+    src = Path(tmpdir.name) / "src"
+    if report.commit:
+        t0 = time.perf_counter()
+        try:
+            clone_commit(report.repo, report.commit, src)
+            src_ok = True
+        except (RuntimeError, subprocess.TimeoutExpired):  # host refused fetch-by-SHA: use tags
+            shutil.rmtree(src, ignore_errors=True)
+            report.commit = None
+        report.timed("git_clone", t0)
+    with tmpdir:
+        return _finish(report, info, version, wheel, src, src_ok)
+
+
+def _finish(report: Report, info: dict, version: str, wheel: dict, src: Path, src_ok: bool) -> Report:
+    if not src_ok:
+        t0 = time.perf_counter()
+        try:
+            report.tag = find_tag(report.repo, info["name"], version)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            report.error = str(e)
+        report.timed("git_tags", t0)
+        if not report.tag and not report.error:
+            report.error = (f"no git tag found for version {version}, and no signed attestation "
+                            "naming its source commit")
+        if report.error:
+            report.verdict = verdict(report)
+            return report
 
     t0 = time.perf_counter()
     wheel_bytes = http_get(wheel["url"], timeout=120)
@@ -458,8 +499,7 @@ def check(spec: str, use_intel: bool = True) -> Report:
         report.verdict = verdict(report)
         return report
 
-    with tempfile.TemporaryDirectory(prefix="sourcematch-") as tmp:
-        src = Path(tmp) / "src"
+    if not src_ok:
         t0 = time.perf_counter()
         try:
             clone_tag(report.repo, report.tag, src)
@@ -469,9 +509,9 @@ def check(spec: str, use_intel: bool = True) -> Report:
             return report
         finally:
             report.timed("git_clone", t0)
-        t0 = time.perf_counter()
-        compare(wheel_bytes, src, report)
-        report.timed("compare", t0)
+    t0 = time.perf_counter()
+    compare(wheel_bytes, src, report)
+    report.timed("compare", t0)
 
     report.verdict = verdict(report)
     return report

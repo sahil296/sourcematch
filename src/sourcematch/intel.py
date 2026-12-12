@@ -11,6 +11,7 @@ release-vs-source check still runs.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sqlite3
@@ -171,10 +172,123 @@ def provenance(name: str, version: str, filename: str, cache: Cache | None = Non
     pubs = []
     for b in data.get("attestation_bundles", []):
         p = b.get("publisher") or {}
-        pubs.append({"kind": p.get("kind"), "repository": p.get("repository"), "workflow": p.get("workflow")})
+        pub = {"kind": p.get("kind"), "repository": p.get("repository"), "workflow": p.get("workflow")}
+        for a in b.get("attestations", []):
+            pub.update(attestation_source(a))
+            break
+        pubs.append(pub)
     result = {"ok": True, "attested": bool(pubs), "publishers": pubs}
     cache.put(key, result)
     return result
+
+
+# ---------------------------------------------------------------- attested source commit
+# Every PEP 740 attestation is signed with a short-lived Sigstore (Fulcio) certificate whose
+# extensions name the exact repository and commit the CI job ran on. PyPI verifies the signature
+# and the Trusted Publisher before accepting the upload, so we read these fields from the cert
+# PyPI serves instead of guessing a git tag. (We rely on PyPI's verification; we don't re-verify
+# the Sigstore chain ourselves.)
+FULCIO = {"1.3.6.1.4.1.57264.1.12": "source_repo",     # Source Repository URI
+          "1.3.6.1.4.1.57264.1.13": "source_commit",   # Source Repository Digest
+          "1.3.6.1.4.1.57264.1.14": "source_ref"}      # Source Repository Ref
+
+
+def _tlv(buf: bytes, i: int) -> tuple[int, int, int]:
+    """DER tag-length-value at i -> (tag, value start, value end)."""
+    tag = buf[i]
+    n = buf[i + 1]
+    j = i + 2
+    if n & 0x80:
+        k = n & 0x7F
+        if not 0 < k <= 4:
+            raise ValueError("bad DER length")
+        n = int.from_bytes(buf[j:j + k], "big")
+        j += k
+    if j + n > len(buf):
+        raise ValueError("DER overruns buffer")
+    return tag, j, j + n
+
+
+def _oid(b: bytes) -> str:
+    parts = [b[0] // 40, b[0] % 40]
+    v = 0
+    for c in b[1:]:
+        v = (v << 7) | (c & 0x7F)
+        if not c & 0x80:
+            parts.append(v)
+            v = 0
+    return ".".join(map(str, parts))
+
+
+def cert_source(der: bytes) -> dict:
+    """Pull the Fulcio source-repo extensions out of a DER certificate (no crypto library needed)."""
+    out: dict = {}
+
+    def walk(lo: int, hi: int, depth: int) -> None:
+        i = lo
+        while i < hi and depth < 12:
+            tag, a, b = _tlv(der, i)
+            if tag == 0x30 and b - a > 2 and der[a] == 0x06:           # SEQUENCE starting with an OID
+                _, oa, ob = _tlv(der, a)
+                name = FULCIO.get(_oid(der[oa:ob]))
+                if name:
+                    j = ob
+                    t, va, vb = _tlv(der, j)
+                    if t == 0x01:                                       # optional `critical` BOOLEAN
+                        t, va, vb = _tlv(der, vb)
+                    raw = der[va:vb]
+                    try:                                                # value is a DER UTF8String
+                        it, ia, ib = _tlv(raw, 0)
+                        raw = raw[ia:ib] if it == 0x0C and ib == len(raw) else raw
+                    except (ValueError, IndexError):
+                        pass
+                    out[name] = raw.decode("utf-8", "replace")
+            if tag & 0x20 or tag in (0xA0, 0xA3):                       # constructed: descend
+                walk(a, b, depth + 1)
+            i = b
+
+    try:
+        walk(0, len(der), 0)
+    except (ValueError, IndexError):
+        pass
+    if not re.fullmatch(r"[0-9a-f]{40}", out.get("source_commit", "")):
+        out.pop("source_commit", None)
+    return out
+
+
+def attestation_source(att: dict) -> dict:
+    """Source repo/commit from the attestation cert, plus the sha256 digests it was signed for."""
+    out: dict = {}
+    try:
+        out.update(cert_source(base64.b64decode(att["verification_material"]["certificate"])))
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        stmt = json.loads(base64.b64decode(att["envelope"]["statement"]))
+        out["subject_sha256"] = [s.get("digest", {}).get("sha256") for s in stmt.get("subject", [])]
+    except (KeyError, TypeError, ValueError):
+        pass
+    return out
+
+
+REPO_HOSTS = ("github.com", "gitlab.com", "codeberg.org", "bitbucket.org")
+
+
+def repo_id(url: str | None) -> str | None:
+    """Host-qualified, lower-case repo id: https://GitLab.com/Grp/Sub/Proj.git -> gitlab.com/grp/sub/proj"""
+    if not url:
+        return None
+    m = re.match(r"(?:https?://|git\+https://)?(?:www\.)?([\w.-]+)/(.+)", url.strip())
+    if not m or m.group(1).lower() not in REPO_HOSTS:
+        return None
+    path = re.split(r"/-/|/tree/|/blob/|/src/|/issues|/releases|[?#]", m.group(2))[0]
+    segs = [p for p in path.strip("/").split("/") if p]
+    if len(segs) < 2:
+        return None
+    if m.group(1).lower() != "gitlab.com":
+        segs = segs[:2]                                    # only GitLab has nested groups
+    segs[-1] = segs[-1].removesuffix(".git")
+    return f"{m.group(1).lower()}/{'/'.join(segs).lower()}"
 
 
 def repo_slug(url: str | None) -> str | None:

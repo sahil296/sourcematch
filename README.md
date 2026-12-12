@@ -42,14 +42,16 @@ on GitHub, and it blocks anything that isn't:
 /plugin install sourcematch --marketplace sahil296/sourcematch
 ```
 
-**Codex, Cursor, VS Code, Gemini CLI, Windsurf, Claude Desktop**: one command sets up every assistant it finds:
+**Codex, Cursor, Gemini CLI, VS Code, Windsurf, Claude Desktop**: one command sets up every assistant it finds,
+including automatic install blocking in Codex, Cursor and Gemini CLI:
 
 ```
 uvx --from git+https://github.com/sahil296/sourcematch sourcematch setup
 ```
 
 > Needs [uv](https://docs.astral.sh/uv/) (`brew install uv`, or `curl -LsSf https://astral.sh/uv/install.sh | sh`).
-> `setup` leaves your other settings alone; `--dry-run` previews it and `--remove` undoes it.
+> `setup` leaves your other settings and hooks alone; `--dry-run` previews it and `--remove` undoes it.
+> Codex asks you to approve new hooks: run `/hooks` once in Codex and trust the sourcematch hook.
 
 ## 🛡️ What it catches
 
@@ -60,14 +62,15 @@ uvx --from git+https://github.com/sahil296/sourcematch sourcematch setup
 | **Tampered releases** | PyPI release contains code that isn't in the GitHub source | 🛑 blocked |
 | **Repo impersonation** | metadata claims `psf/requests`, but the signed build came from a different repo | 🛑 blocked |
 | **Hijacked projects** | `mem8` 6.0.1 was compromised, while 6.0.0 is clean | ⚠️ allowed, with a warning |
-| **Can't be verified** | compiled packages, or packages with no GitHub tag | ⚠️ allowed, flagged as *unverified* |
+| **Payload hidden until runtime** | encrypted or downloaded code that static checks can't read | 🛑 caught by `sourcematch deep` |
+| **Can't be verified** | compiled packages, or no tag *and* no signed build record | ⚠️ allowed, flagged as *unverified* |
 
 ## 🔍 How it works
 
 ```mermaid
 flowchart LR
     A[Agent runs<br/>pip install X] --> B{sourcematch}
-    B --> C[PyPI release<br/>vs GitHub tag<br/>file by file]
+    B --> C[PyPI release<br/>vs source commit<br/>file by file]
     B --> D[OSV.dev<br/>known malware]
     B --> E[PyPI signed<br/>build provenance]
     B --> F[Code scan<br/>secrets theft, droppers,<br/>persistence]
@@ -77,13 +80,19 @@ flowchart LR
     G -->|can't verify| J[⚠️ Install + warn]
 ```
 
-1. **Release vs source.** It downloads the PyPI release (hash-checked), clones the matching GitHub tag and compares
-   every file. Normal build output, like version files and generated `.pth` files, is recognised and ignored.
+1. **Release vs source.** It downloads the PyPI release (hash-checked), fetches the source and compares every file.
+   When PyPI has a [signed build record](https://peps.python.org/pep-0740/), it uses the **exact commit** the release
+   was built from, so no tag is needed. Otherwise it finds the release tag. Works with GitHub, GitLab, Codeberg and
+   Bitbucket. Normal build output, like version files and generated `.pth` files, is recognised and ignored.
 2. **Known malware.** It looks the package up in [OSV.dev](https://osv.dev), which includes OpenSSF's
    malicious-packages feed, and still finds malware that PyPI has already deleted.
 3. **Provenance.** PyPI's [signed build records](https://peps.python.org/pep-0740/) prove which repository built the file.
 4. **Code scan.** Unexpected code is analysed (never run) for secret theft, download-and-run, embedded payloads and
    persistence, and the scanner sees through string tricks like `getattr(__import__('o'+'s'), 'sys'+'tem')`.
+
+5. **Sandbox (on demand).** `sourcematch deep PKG` installs and imports the package inside a throwaway container
+   with no network, a read-only filesystem and fake secrets as bait, then reports what it tried: network calls,
+   reading keys, persistence, launching programs, running hidden code.
 
 Everything runs **on your machine**. It's free and open source, with no account and no API key. Malware data refreshes
 every 6 hours and detection rules once a day, automatically.
@@ -96,6 +105,7 @@ every 6 hours and detection rules once a day, automatically.
 | Typo-squats of popular packages, 50 samples | **50 / 50** caught |
 | False alarms on real code (~9,500 files from 120 popular packages) | **0** |
 | Randomized attack lab + hand-written attack suite | **all caught** |
+| Sandbox: false alarms on 35 popular packages (boto3, django, sqlalchemy, openai, ...) | **0** |
 
 Each malware sample is tested at the exact version its report marks as malicious.
 Reproduce it yourself: `python tests/known_malware.py -n 100 --seed 1`.
@@ -122,6 +132,8 @@ Checking 5 package(s) from requirements.txt...
 sourcematch requests flask==3.1.3    # specific packages
 sourcematch --env                    # everything installed in the active environment
 sourcematch -v                       # file-by-file detail
+sourcematch deep some-package        # run it in a locked-down container and watch what it does
+sourcematch deep ./vendor/x.whl      # same, for a wheel file you already have
 sourcematch doctor                   # network troubleshooting
 ```
 
@@ -130,10 +142,15 @@ It exits with code 1 when it finds a problem, so it can block a CI build.
 ## ⚠️ Limits
 
 - **Compiled packages** (like `cryptography`) can't be compared file-by-file yet, so they show as *unverified*.
-- **Packages need a GitHub repo and release tag** to be verified against source.
-- **Code scanning is static analysis.** A payload that's decrypted at run time can evade it, but not the
-  release-vs-source comparison.
-- **Automatic blocking** is available in Claude Code today. The other assistants can call sourcematch as a tool.
+  This is the open research problem the project is working on next.
+- **Source must be findable.** A package needs either a signed build record on PyPI or a release tag, on GitHub,
+  GitLab, Codeberg or Bitbucket. The commit in a signed build record is trusted because PyPI verifies the
+  signature at upload; sourcematch doesn't re-verify the Sigstore chain itself.
+- **The sandbox only watches install and import.** It needs Docker or Podman (it refuses to run without one), and
+  takes 10–60 s, so it isn't part of automatic blocking. Code that waits, detects sandboxes, or only runs when a
+  function or CLI command is called can stay hidden.
+- **Automatic blocking** works in Claude Code, Codex, Cursor and Gemini CLI. VS Code, Windsurf and Claude Desktop
+  can call sourcematch as a tool.
 
 <details>
 <summary><b>🧪 Development</b></summary>

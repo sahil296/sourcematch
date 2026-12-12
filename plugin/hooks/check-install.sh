@@ -8,4 +8,4 @@ if ! command -v uvx >/dev/null 2>&1; then
   echo '{"systemMessage": "sourcematch: uv is not installed, so this install was not checked. Install uv: https://docs.astral.sh/uv/"}'
   exit 0
 fi
-printf '%s' "$input" | uvx --from "git+https://github.com/sahil296/sourcematch@v0.4.3" sourcematch hook
+printf '%s' "$input" | uvx --from "git+https://github.com/sahil296/sourcematch@v0.5.0" sourcematch hook

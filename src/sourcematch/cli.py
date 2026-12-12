@@ -22,6 +22,7 @@ COLORS = {"MATCH": "\033[32m", "MINOR_DIFFS": "\033[32m", "MISMATCH": "\033[31m"
           "KNOWN_MALICIOUS": "\033[41;97m", "UNVERIFIED": "\033[33m"}
 ICONS = {"MATCH": "✔", "MINOR_DIFFS": "✔", "MISMATCH": "✘", "KNOWN_MALICIOUS": "✘", "UNVERIFIED": "?"}
 RESET, DIM, BOLD = "\033[0m", "\033[2m", "\033[1m"
+RED, GREEN, YELLOW = "\033[31m", "\033[32m", "\033[33m"
 TTY = sys.stdout.isatty()
 
 
@@ -75,7 +76,8 @@ def print_detail(r: Report) -> None:
     if r.error:
         print(f"  {r.error}")
     if r.repo:
-        print(f"  source: {r.repo} @ {r.tag}")
+        print(f"  source: {r.repo} @ " + (f"{r.commit[:12]} (commit named in the signed PyPI attestation)"
+                                          if r.commit else str(r.tag)))
     for f in r.files:
         if f.status != "MATCH":
             sc = f" score {f.score:.0f}" if f.score is not None else ""
@@ -141,13 +143,40 @@ def cmd_setup(a) -> int:
     return run(remove=a.remove, dry_run=a.dry_run, only=a.only.split(",") if a.only else None)
 
 
-def cmd_hook(_a) -> int:
+def cmd_deep(a) -> int:
+    from .sandbox import deep, deep_wheel
+    rc = 0
+    for target in a.targets:
+        if not a.json:
+            print(f"Running {target} in a locked-down container (no network, bait secrets)...")
+        r = deep_wheel(target) if target.endswith(".whl") else deep(target)
+        if a.json:
+            print(json.dumps(r, indent=2))
+        elif not r.get("ok"):
+            print(c(YELLOW, f"  ? {r['package']}: {r['error']}"))
+            rc |= 2
+        else:
+            bad = r["verdict"] == "SUSPICIOUS_BEHAVIOR"
+            print(c(RED, f"  ✘ {r['package']}: suspicious behaviour") if bad
+                  else c(GREEN, f"  ✔ {r['package']}: nothing suspicious happened on install/import"))
+            for e in r["evidence"]:
+                print(f"      {e}")
+            if r.get("stubbed_modules"):
+                print(c(DIM, f"      (missing dependencies were stubbed: {', '.join(r['stubbed_modules'][:6])})"))
+            if r.get("import_errors"):
+                print(c(DIM, f"      import errors: {'; '.join(r['import_errors'][:2])[:200]}"))
+            print(c(DIM, f"      {r['limits']}"))
+            rc |= bad
+    return rc
+
+
+def cmd_hook(a) -> int:
     from .hook import main as hook_main
-    return hook_main()
+    return hook_main(a.format)
 
 
 SUBCOMMANDS = {"hook": cmd_hook, "setup": cmd_setup, "update": cmd_update, "stats": cmd_stats, "doctor": cmd_doctor,
-               "score": cmd_score}
+               "score": cmd_score, "deep": cmd_deep}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -157,6 +186,13 @@ def main(argv: list[str] | None = None) -> int:
         if argv[0] == "score":
             ap.add_argument("files", nargs="+")
             ap.add_argument("-v", "--verbose", action="store_true")
+        if argv[0] == "deep":
+            ap.description = ("Run packages inside a locked-down container and report what they do on "
+                              "install/import. Needs Docker or Podman; runs nothing without one.")
+            ap.add_argument("targets", nargs="+", metavar="PKG|WHEEL", help="name, name==version, or a .whl file")
+            ap.add_argument("--json", action="store_true")
+        if argv[0] == "hook":
+            ap.add_argument("--format", default="claude", choices=["claude", "codex", "gemini", "cursor"])
         if argv[0] == "setup":
             ap.description = ("Add sourcematch to every AI assistant on this computer: Claude Code, Codex, "
                               "Gemini CLI, Cursor, Windsurf, VS Code, Claude Desktop.")
@@ -169,7 +205,8 @@ def main(argv: list[str] | None = None) -> int:
         prog="sourcematch",
         description="Check that the Python packages you install match their source code on GitHub.",
         epilog="With no arguments, checks the project in the current folder.\n"
-               "Other commands: setup (add to your AI assistants), doctor, stats, update, score FILE",
+               "Other commands: setup (add to your AI assistants), deep PKG (watch it run in a container),\n"
+               "doctor, stats, update, score FILE",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("packages", nargs="*", help="package or package==version")
     ap.add_argument("-r", "--requirements", metavar="FILE", help="check a requirements file")
@@ -222,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
                 print_detail(r)
         print(f"\n{summary(reports)}")
         if any(r.verdict == "UNVERIFIED" for r in reports):
-            print(c(DIM, "unverified = couldn't be checked (no GitHub repo/tag, or compiled). Not proof of safety."))
+            print(c(DIM, "unverified = couldn't be checked (no source repo/tag/attestation, or compiled). Not proof of safety."))
         failed = {(r.advisories or {}).get("error") for r in reports
                   if r.advisories and not r.advisories.get("ok", True)}
         if failed:

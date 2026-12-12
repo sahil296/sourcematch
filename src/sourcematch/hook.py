@@ -210,24 +210,68 @@ def decide(reports) -> dict | None:
     return out
 
 
-def main() -> int:
+FORMATS = ("claude", "codex", "gemini", "cursor")
+
+
+def read_event(event: dict, fmt: str) -> tuple[str | None, str | None]:
+    """(command, cwd) from each assistant's hook input, or (None, None) if not a shell call."""
+    if fmt == "cursor":  # beforeShellExecution: command at the top level
+        roots = event.get("workspace_roots") or []
+        return event.get("command"), event.get("cwd") or (roots[0] if roots else None)
+    tool = event.get("tool_name")
+    shell_tools = {"gemini": ("run_shell_command", "Shell"), "claude": ("Bash", "PowerShell"),
+                   "codex": ("Bash", "shell", "local_shell")}[fmt]
+    if tool is not None and tool not in shell_tools:
+        return None, None
+    return (event.get("tool_input") or {}).get("command"), event.get("cwd")
+
+
+def render(out: dict | None, fmt: str) -> dict | None:
+    """Translate the Claude-style decision into each assistant's output format."""
+    if fmt in ("claude", "codex"):
+        return out
+    hso = (out or {}).get("hookSpecificOutput", {})
+    deny = hso.get("permissionDecision") == "deny"
+    msg = (out or {}).get("systemMessage")
+    if fmt == "gemini":
+        if deny:
+            return {"decision": "deny", "reason": hso["permissionDecisionReason"], "systemMessage": msg}
+        return {"decision": "allow", "systemMessage": msg} if msg else None
+    # cursor: always answer explicitly - a missing/invalid answer is treated as "allow" anyway,
+    # but an explicit decision keeps behaviour predictable
+    if deny:
+        return {"permission": "deny", "user_message": msg, "agent_message": hso["permissionDecisionReason"]}
+    reply = {"permission": "allow"}
+    if msg:
+        reply["user_message"] = msg
+    if hso.get("additionalContext"):
+        reply["agent_message"] = hso["additionalContext"]
+    return reply
+
+
+def main(fmt: str = "claude") -> int:
+    if fmt not in FORMATS:
+        fmt = "claude"
     if os.environ.get("SOURCEMATCH_HOOK", "").lower() in ("0", "off", "false"):
+        _emit(render(None, fmt))
         return 0
     try:
         event = json.loads(sys.stdin.read() or "{}")
-        if event.get("tool_name") not in (None, "Bash", "PowerShell"):
-            return 0
-        command = (event.get("tool_input") or {}).get("command") or ""
-        specs, _skipped = find_installs(command, event.get("cwd"))
+        command, cwd = read_event(event, fmt)
+        specs, _skipped = find_installs(command or "", cwd)
         if not specs:
+            _emit(render(None, fmt))
             return 0
         from .core import scan
         from .rules import home
         reports = scan(specs[:40], db_path=str(home() / "history.db"))
-        out = decide(reports)
-        if out:
-            print(json.dumps(out))
+        _emit(render(decide(reports), fmt))
         return 0
     except Exception as e:  # fail open, but say so
-        print(json.dumps({"systemMessage": f"⚠ sourcematch couldn't check this install ({type(e).__name__}: {e})"}))
+        _emit(render({"systemMessage": f"⚠ sourcematch couldn't check this install ({type(e).__name__}: {e})"}, fmt))
         return 0
+
+
+def _emit(out: dict | None) -> None:
+    if out:
+        print(json.dumps(out))  # always json.dumps: hand-built JSON is how hooks silently fail open

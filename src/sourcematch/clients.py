@@ -99,6 +99,116 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
 
 
+# ---------------------------------------------------------------- install-guard hooks
+
+GUARD_MARK = "sourcematch-guard"
+PREFILTER = r"(^|[^[:alnum:]_])(pip[0-9.]*|uv|uvx|poetry|pipx)([^[:alnum:]_]|$)"
+
+
+def guard_script(cmd: list[str]) -> str:
+    """Shell guard that every assistant's hook calls. Exits in milliseconds for ordinary
+    commands; only Python installs start sourcematch. Absolute paths: GUI apps lack your PATH."""
+    run = " ".join(f'"{c}"' for c in cmd[:-1]) + " sourcematch hook"  # uvx --from git+...@vX
+    return f"""#!/bin/sh
+# {GUARD_MARK}: written by `sourcematch setup` - checks Python installs before AI agents run them.
+fmt="${{1:-claude}}"
+input=$(cat)
+quiet() {{ [ "$fmt" = cursor ] && echo '{{"permission": "allow"}}'; exit 0; }}
+printf '%s' "$input" | grep -qE '{PREFILTER}' || quiet
+if [ ! -x "{cmd[0]}" ]; then
+  [ "$fmt" = cursor ] && echo '{{"permission": "allow", "user_message": "sourcematch: uv is missing, install was not checked"}}'
+  exit 0
+fi
+printf '%s' "$input" | {run} --format "$fmt"
+"""
+
+
+def _guard_path() -> Path:
+    from .rules import home
+    return home() / "hooks" / "check-install.sh"
+
+
+def _write_guard(cmd: list[str], dry: bool) -> Path:
+    path = _guard_path()
+    if not dry:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(guard_script(cmd))
+        path.chmod(0o755)
+    return path
+
+
+def _is_ours(group) -> bool:
+    """Our hook entries call the guard script at ~/.sourcematch/hooks/check-install.sh."""
+    text = json.dumps(group)
+    return "sourcematch" in text and "check-install.sh" in text
+
+
+def _merge_hook(path: Path, event: str, entry: dict, dry: bool, extra_top: dict | None = None) -> str:
+    """Add (or with entry=None remove) our hook in a hooks file shaped {"hooks": {event: [...]}}.
+    Other hooks are kept; ours are recognised by the guard script's path (see _is_ours)."""
+    if path.exists():
+        try:
+            data = json.loads(path.read_text() or "{}")
+        except ValueError:
+            return f"skipped: {path} isn't plain JSON, left untouched"
+    else:
+        if entry is None:
+            return "no hook"
+        data = {}
+    hooks = data.setdefault("hooks", {})
+    groups = [g for g in hooks.get(event, []) if not _is_ours(g)]
+    had = len(groups) != len(hooks.get(event, []))
+    if entry is None:
+        if not had:
+            return "no hook"
+    elif [*groups, entry] == hooks.get(event):
+        return "hook already set up"
+    if dry:
+        return "would remove hook" if entry is None else "would add hook"
+    hooks[event] = groups + ([entry] if entry is not None else [])
+    if not hooks[event]:
+        hooks.pop(event)
+    for k, v in (extra_top or {}).items():
+        data.setdefault(k, v)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        backup = path.with_name(path.name + ".sourcematch-backup")
+        if not backup.exists():
+            shutil.copy2(path, backup)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+    return "hook removed" if entry is None else "hook added"
+
+
+def guard_entries(fmt: str) -> tuple[Path, str, dict, dict | None]:
+    """(hooks file, event, our entry, extra top-level keys) for each assistant."""
+    cmd = f'sh "{_guard_path()}" {fmt}'
+    if fmt == "claude":
+        return (_home() / ".claude" / "settings.json", "PreToolUse",
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd, "timeout": 120}]}, None)
+    if fmt == "codex":
+        return (_home() / ".codex" / "hooks.json", "PreToolUse",
+                {"matcher": "^Bash$", "hooks": [{"type": "command", "command": cmd, "timeout": 120,
+                                                 "statusMessage": "sourcematch: checking packages"}]}, None)
+    if fmt == "gemini":
+        return (_home() / ".gemini" / "settings.json", "BeforeTool",
+                {"matcher": "run_shell_command", "hooks": [{"name": "sourcematch", "type": "command",
+                                                            "command": cmd, "timeout": 120000,
+                                                            "description": "Blocks malicious Python package installs"}]},
+                None)
+    return (_home() / ".cursor" / "hooks.json", "beforeShellExecution",
+            {"command": cmd, "timeout": 120, "matcher": "pip|uv|poetry|pipx"}, {"version": 1})
+
+
+def install_guard(fmt: str, cmd: list[str] | None, dry: bool) -> str:
+    path, event, entry, extra = guard_entries(fmt)
+    if cmd is None:
+        return _merge_hook(path, event, None, dry)
+    _write_guard(cmd, dry)
+    return _merge_hook(path, event, entry, dry, extra)
+
+
 # ---------------------------------------------------------------- assistants
 
 @dataclass
@@ -108,6 +218,7 @@ class Client:
     install: Callable[[list[str], bool], str]
     remove: Callable[[bool], str]
     note: str = ""
+    guard: str | None = None  # hook format, if this assistant can block installs
 
 
 def _json_client(name: str, path: Callable[[], Path], key: str = "mcpServers",
@@ -149,6 +260,11 @@ def _cli_client(name: str, exe: str, add: Callable[[str, list[str]], list[str]],
     return Client(name=name, detect=lambda: shutil.which(exe) is not None, install=install, remove=remove, note=note)
 
 
+def _with_guard(c: Client, fmt: str) -> Client:
+    c.guard = fmt
+    return c
+
+
 def _claude_plugin_installed() -> bool:
     try:
         s = json.loads((_home() / ".claude" / "settings.json").read_text())
@@ -166,20 +282,21 @@ def clients() -> list[Client]:
     plugin_aware = Client(
         name="Claude Code",
         detect=claude_cli.detect,
-        install=lambda cmd, dry: ("already installed as a plugin" if _claude_plugin_installed()
-                                  else claude_cli.install(cmd, dry)),
-        remove=claude_cli.remove)
+        install=lambda cmd, dry: ("already installed as a plugin (blocking hook included)"
+                                  if _claude_plugin_installed() else claude_cli.install(cmd, dry)),
+        remove=claude_cli.remove,
+        guard="claude")
     return [
         plugin_aware,
-        _cli_client("Codex (CLI, IDE extension, ChatGPT app)", "codex",
-                    add=lambda b, cmd: [b, "mcp", "add", NAME, "--", *cmd],
-                    rm=lambda b: [b, "mcp", "remove", NAME],
-                    listing=lambda b: [b, "mcp", "list"]),
-        _cli_client("Gemini CLI", "gemini",
-                    add=lambda b, cmd: [b, "mcp", "add", "--scope", "user", NAME, cmd[0], "--", *cmd[1:]],
-                    rm=lambda b: [b, "mcp", "remove", "--scope", "user", NAME],
-                    listing=lambda b: [b, "mcp", "list"]),
-        _json_client("Cursor", lambda: _home() / ".cursor" / "mcp.json"),
+        _with_guard(_cli_client("Codex (CLI, IDE extension, ChatGPT app)", "codex",
+                                add=lambda b, cmd: [b, "mcp", "add", NAME, "--", *cmd],
+                                rm=lambda b: [b, "mcp", "remove", NAME],
+                                listing=lambda b: [b, "mcp", "list"]), "codex"),
+        _with_guard(_cli_client("Gemini CLI", "gemini",
+                                add=lambda b, cmd: [b, "mcp", "add", "--scope", "user", NAME, cmd[0], "--", *cmd[1:]],
+                                rm=lambda b: [b, "mcp", "remove", "--scope", "user", NAME],
+                                listing=lambda b: [b, "mcp", "list"]), "gemini"),
+        _with_guard(_json_client("Cursor", lambda: _home() / ".cursor" / "mcp.json"), "cursor"),
         _json_client("Windsurf", lambda: _home() / ".codeium" / "windsurf" / "mcp_config.json"),
         _json_client("VS Code (Copilot)", lambda: _app_support("Code", "User", "mcp.json"), key="servers",
                      entry=lambda cmd: {"type": "stdio", **_std_entry(cmd)}),
@@ -194,6 +311,7 @@ def run(remove: bool = False, dry_run: bool = False, only: list[str] | None = No
         print(f"✘ {e}")
         return 1
     found = 0
+    notes: list[str] = []
     for cl in clients():
         if only and not any(o.lower() in cl.name.lower() for o in only):
             continue
@@ -203,6 +321,16 @@ def run(remove: bool = False, dry_run: bool = False, only: list[str] | None = No
         found += 1
         try:
             status = cl.remove(dry_run) if remove else cl.install(cmd, dry_run)
+            if cl.guard and not status.startswith("failed"):
+                if cl.guard == "claude" and _claude_plugin_installed() and not remove:
+                    pass  # the plugin ships its own hook
+                else:
+                    g = install_guard(cl.guard, None if remove else cmd, dry_run)
+                    if g not in ("no hook",):
+                        status += f"; {g}"
+                    if cl.guard == "codex" and g == "hook added":
+                        notes.append("Codex: run /hooks once and trust the sourcematch hook (Codex asks "
+                                     "you to approve hooks, and again after each update).")
         except Exception as e:  # one broken assistant must not stop the others
             status = f"failed: {e}"
         mark = "✘" if status.startswith("failed") or status.startswith("skipped") else "✔"
@@ -211,6 +339,9 @@ def run(remove: bool = False, dry_run: bool = False, only: list[str] | None = No
         print("No supported AI assistant found. Supported: Claude Code, Codex, Gemini CLI, Cursor, "
               "Windsurf, VS Code, Claude Desktop.")
         return 1
+    for n in notes:
+        print(f"\n  note: {n}")
     if not remove and not dry_run:
-        print("\nRestart any assistant that was open, then ask it: \"is requests safe to install?\"")
+        print("\nRestart any assistant that was open. Installs are now checked automatically in "
+              "Claude Code, Codex, Gemini CLI and Cursor;\nin the others, ask: \"is requests safe to install?\"")
     return 0

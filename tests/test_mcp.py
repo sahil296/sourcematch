@@ -15,7 +15,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 EXPECTED_TOOLS = {"check_package", "check_requirements", "score_code", "check_local_wheel",
-                  "lookup_advisories", "scan_history", "update_sources", "diagnose_network", "check_project"}
+                  "lookup_advisories", "scan_history", "update_sources", "diagnose_network", "check_project", "deep_check"}
 
 
 def payload(result) -> dict:

@@ -13,7 +13,9 @@ Act on the verdict:
 - `MATCH` or `MINOR_DIFFS`: fine to proceed. Mention "verified against source" in one line.
 - `KNOWN_MALICIOUS`: do not install. Show the advisory id and summary, and suggest the real package if the name looks like a typo-squat.
 - `MISMATCH`: do not install. Show the flagged files and findings, and let the user decide.
-- `UNVERIFIED`: say it could not be verified and why (compiled package, no repo or tag). It is not proof of safety; continue only if the user agrees.
+- `UNVERIFIED`: say it could not be verified and why (compiled package, no repo, tag or signed build record). It is not proof of safety; continue only if the user agrees. If they want more assurance, offer `deep_check`.
+
+`deep_check` runs the package inside a locked-down container and reports what it does on install and import. It takes 10-60 seconds and needs Docker or Podman, so use it only when the user asks for a deeper look, for an unverified or unfamiliar package they still want, or for a wheel file of unknown origin. Never suggest running a suspicious package outside it.
 
 Report known vulnerabilities separately, as a reason to pick a newer version, not as malware.
 

@@ -34,7 +34,7 @@ def compact(r) -> dict:
     adv = d.get("advisories") or {}
     out = {
         "package": d["package"], "version": d["version"], "verdict": d["verdict"],
-        "repo": d["repo"], "tag": d["tag"], "error": d["error"], "findings": d["findings"],
+        "repo": d["repo"], "tag": d["tag"], "commit": d.get("commit"), "error": d["error"], "findings": d["findings"],
         "known_malicious": adv.get("malicious", []),
         "vulnerabilities": [v["id"] for v in adv.get("vulnerabilities", [])],
         "files_checked": sum(d["counts"].values()),
@@ -162,6 +162,19 @@ def diagnose_network() -> dict:
     to PyPI, OSV and GitHub, proxy settings in effect, and one timed real request."""
     from .net import diagnose
     return diagnose()
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+def deep_check(package: str | None = None, wheel_path: str | None = None) -> dict:
+    """Run a package inside a locked-down Docker/Podman container (no network, read-only, bait
+    secrets) and report what it does when installed and imported: network, secret reads,
+    persistence, spawning programs, hidden code. Catches payloads that static checks can't see
+    (decrypted or downloaded at runtime). Give `package` ("name" or "name==version") or a local
+    `wheel_path`. Takes ~10-60s. Refuses (runs nothing) if no container runtime is running."""
+    from .sandbox import deep, deep_wheel
+    if bool(package) == bool(wheel_path):
+        return {"ok": False, "error": "give exactly one of package or wheel_path"}
+    return deep(package) if package else deep_wheel(wheel_path)
 
 
 def main() -> None:
